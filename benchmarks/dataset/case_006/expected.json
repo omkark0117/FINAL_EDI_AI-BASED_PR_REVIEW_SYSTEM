@@ -1,0 +1,17 @@
+{
+  "case_id": "case_006",
+  "must_find": [
+    {
+      "file": "app/auth_cfg.py",
+      "lines": [
+        1,
+        3
+      ],
+      "category": "security",
+      "cwe": "CWE-798",
+      "severity": "HIGH",
+      "description": "Hardcoded credential and non-constant-time check"
+    }
+  ],
+  "may_find": []
+}

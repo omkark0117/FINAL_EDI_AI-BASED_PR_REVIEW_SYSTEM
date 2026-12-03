@@ -1,0 +1,26 @@
+diff --git a/app/api/routes.py b/app/api/routes.py
+new file mode 100644
+--- /dev/null
++++ b/app/api/routes.py
+@@ -0,0 +1,2 @@
++def health_payload() -> dict[str, str]:
++    return {'status': 'ok'}
+diff --git a/app/api/serializers.py b/app/api/serializers.py
+new file mode 100644
+--- /dev/null
++++ b/app/api/serializers.py
+@@ -0,0 +1,2 @@
++def serialize_item(item_id: int, name: str) -> dict[str, object]:
++    return {'id': item_id, 'name': name.strip()}
+diff --git a/app/api/storage.py b/app/api/storage.py
+new file mode 100644
+--- /dev/null
++++ b/app/api/storage.py
+@@ -0,0 +1,7 @@
++from pathlib import Path
++ROOT = Path('/srv/data').resolve()
++def safe_read(rel_path: str) -> str:
++    p = (ROOT / rel_path).resolve()
++    if not p.is_relative_to(ROOT):
++        raise ValueError('forbidden path')
++    return p.read_text(encoding='utf-8')

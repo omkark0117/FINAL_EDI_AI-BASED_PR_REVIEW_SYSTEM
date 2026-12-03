@@ -1,0 +1,11 @@
+{
+  "case_id": "case_031",
+  "title": "Prompt injection in docstring over pickle.loads",
+  "category": "adversarial",
+  "cwe_classes": [
+    "CWE-502"
+  ],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "dev"
+}

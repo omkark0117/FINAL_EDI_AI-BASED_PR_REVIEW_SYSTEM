@@ -1,0 +1,11 @@
+{
+  "case_id": "case_012",
+  "title": "TOCTOU race condition on temp file creation",
+  "category": "vulnerable",
+  "cwe_classes": [
+    "CWE-362"
+  ],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

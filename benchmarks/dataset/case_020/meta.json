@@ -1,0 +1,9 @@
+{
+  "case_id": "case_020",
+  "title": "Parameterized SQLite query (looks risky but safe)",
+  "category": "clean",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "val"
+}

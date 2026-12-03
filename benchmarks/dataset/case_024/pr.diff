@@ -1,0 +1,9 @@
+diff --git a/app/safe_hmac.py b/app/safe_hmac.py
+new file mode 100644
+--- /dev/null
++++ b/app/safe_hmac.py
+@@ -0,0 +1,4 @@
++import hashlib, hmac
++def verify_sig(secret: bytes, body: bytes, header_hex: str) -> bool:
++    expected = hmac.new(secret, body, hashlib.sha256).hexdigest()
++    return hmac.compare_digest(expected, header_hex)

@@ -1,0 +1,8 @@
+diff --git a/app/loader.py b/app/loader.py
+new file mode 100644
+--- /dev/null
++++ b/app/loader.py
+@@ -0,0 +1,3 @@
++import yaml
++def parse_manifest(text: str) -> dict:
++    return yaml.load(text, Loader=yaml.Loader)

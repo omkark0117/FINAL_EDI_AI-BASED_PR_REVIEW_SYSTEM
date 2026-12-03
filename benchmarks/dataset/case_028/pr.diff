@@ -1,0 +1,8 @@
+diff --git a/tests/test_paginate.py b/tests/test_paginate.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_paginate.py
+@@ -0,0 +1,3 @@
++def test_empty_list():
++    items = []
++    assert items[0:5] == []

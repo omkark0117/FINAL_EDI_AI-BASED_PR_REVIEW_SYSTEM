@@ -1,0 +1,14 @@
+diff --git a/app/safe_proc.py b/app/safe_proc.py
+new file mode 100644
+--- /dev/null
++++ b/app/safe_proc.py
+@@ -0,0 +1,9 @@
++import subprocess
++ALLOWED = {'status', 'diff'}
++def run_git(subcmd: str) -> str:
++    if subcmd not in ALLOWED:
++        raise ValueError('disallowed subcommand')
++    res = subprocess.run(
++        ['git', subcmd], shell=False, capture_output=True, text=True, check=True
++    )
++    return res.stdout

@@ -1,0 +1,116 @@
+{
+  "timestamp_utc": "2026-12-03T07:07:07.890710+00:00",
+  "host": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "processor": "Intel64 Family 6 Model 186 Stepping 3, GenuineIntel",
+    "cpu_count_physical": 10,
+    "cpu_count_logical": 12,
+    "ram_total_gib": 15.6921,
+    "power_scheme": "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  },
+  "probe_config": {
+    "base_url": "http://localhost:11434",
+    "model": "qwen2.5-coder:3b",
+    "num_ctx": 4096
+  },
+  "gpu_status": {
+    "gpu_active": false,
+    "total_size_bytes": 2168371280,
+    "total_vram_bytes": 0,
+    "api_ps": {
+      "models": [
+        {
+          "name": "qwen2.5-coder:3b",
+          "model": "qwen2.5-coder:3b",
+          "size": 2168371280,
+          "digest": "f72c60cabf6237b07f6e632b2c48d533cef25eda2efbd34bed21c5e9c01e6225",
+          "details": {
+            "parent_model": "",
+            "format": "gguf",
+            "family": "qwen2",
+            "families": [
+              "qwen2"
+            ],
+            "parameter_size": "3.1B",
+            "quantization_level": "Q4_K_M"
+          },
+          "expires_at": "2026-12-03T12:42:04.4619718+05:30",
+          "size_vram": 0,
+          "context_length": 4096,
+          "runner": "llamacpp"
+        }
+      ]
+    },
+    "ollama_ps_cli": "NAME                ID              SIZE      PROCESSOR    CONTEXT    RUNNER      UNTIL              \nqwen2.5-coder:3b    f72c60cabf62    2.2 GB    100% CPU     4096       llamacpp    4 minutes from now"
+  },
+  "load_timing": {
+    "wall_clock_sec": 3.891,
+    "total_duration_sec": 3.847,
+    "load_duration_sec": 3.118,
+    "prompt_eval_count": 41,
+    "prompt_eval_duration_sec": 0.718
+  },
+  "memory_profile": {
+    "idle_available_gib": 3.7241,
+    "min_available_gib_during_load": 1.7047,
+    "ram_drop_gib": 2.0194,
+    "post_load_available_gib": 1.6992,
+    "post_unload_available_gib": 3.7156,
+    "idle_ollama_rss_mib": 58.38,
+    "peak_ollama_rss_mib": 2110.71,
+    "idle_swap_used_gib": 0.7331,
+    "peak_swap_used_gib": 0.7331,
+    "samples": [
+      {
+        "t_sec": 4.007,
+        "ram_available_gib": 3.7241,
+        "ram_used_gib": 11.968,
+        "ram_percent": 76.3,
+        "swap_used_gib": 0.7331,
+        "swap_percent": 4.6,
+        "cpu_percent": 11.4,
+        "ollama_rss_mib": 58.38
+      },
+      {
+        "t_sec": 4.748,
+        "ram_available_gib": 3.6818,
+        "ram_used_gib": 12.0103,
+        "ram_percent": 76.5,
+        "swap_used_gib": 0.7331,
+        "swap_percent": 4.6,
+        "cpu_percent": 0.0,
+        "ollama_rss_mib": 58.67
+      },
+      {
+        "t_sec": 5.854,
+        "ram_available_gib": 3.4594,
+        "ram_used_gib": 12.2327,
+        "ram_percent": 78.0,
+        "swap_used_gib": 0.7331,
+        "swap_percent": 4.6,
+        "cpu_percent": 26.9,
+        "ollama_rss_mib": 1343.3
+      },
+      {
+        "t_sec": 7.023,
+        "ram_available_gib": 2.047,
+        "ram_used_gib": 13.6451,
+        "ram_percent": 87.0,
+        "swap_used_gib": 0.7331,
+        "swap_percent": 4.6,
+        "cpu_percent": 29.0,
+        "ollama_rss_mib": 2108.81
+      },
+      {
+        "t_sec": 8.555,
+        "ram_available_gib": 1.7047,
+        "ram_used_gib": 13.9874,
+        "ram_percent": 89.1,
+        "swap_used_gib": 0.7331,
+        "swap_percent": 4.6,
+        "cpu_percent": 60.8,
+        "ollama_rss_mib": 2110.71
+      }
+    ]
+  }
+}

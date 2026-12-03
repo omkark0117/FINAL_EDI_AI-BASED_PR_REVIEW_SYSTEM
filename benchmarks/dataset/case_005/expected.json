@@ -1,0 +1,16 @@
+{
+  "case_id": "case_005",
+  "must_find": [
+    {
+      "file": "app/files.py",
+      "lines": [
+        4
+      ],
+      "category": "security",
+      "cwe": "CWE-22",
+      "severity": "HIGH",
+      "description": "Unvalidated path join allows '..' traversal"
+    }
+  ],
+  "may_find": []
+}

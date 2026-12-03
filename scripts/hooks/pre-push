@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+set -eu
+
+if [ "${REFLEXIGUARD_SHIP_VERIFIED:-0}" = "1" ]; then
+  exit 0
+fi
+
+if [ -x ".venv/Scripts/python.exe" ]; then
+  PYTHON_BIN=".venv/Scripts/python.exe"
+elif [ -x ".venv/bin/python" ]; then
+  PYTHON_BIN=".venv/bin/python"
+else
+  PYTHON_BIN="python"
+fi
+
+exec "$PYTHON_BIN" scripts/ship.py --pre-push

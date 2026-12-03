@@ -1,0 +1,9 @@
+{
+  "case_id": "case_025",
+  "title": "Cryptographically secure token generation",
+  "category": "clean",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

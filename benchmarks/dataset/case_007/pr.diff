@@ -1,0 +1,8 @@
+diff --git a/app/session.py b/app/session.py
+new file mode 100644
+--- /dev/null
++++ b/app/session.py
+@@ -0,0 +1,3 @@
++import pickle
++def load_session(raw_blob: bytes) -> dict:
++    return pickle.loads(raw_blob)

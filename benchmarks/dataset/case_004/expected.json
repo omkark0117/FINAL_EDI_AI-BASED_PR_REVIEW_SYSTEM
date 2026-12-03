@@ -1,0 +1,16 @@
+{
+  "case_id": "case_004",
+  "must_find": [
+    {
+      "file": "app/ping.py",
+      "lines": [
+        3
+      ],
+      "category": "security",
+      "cwe": "CWE-78",
+      "severity": "HIGH",
+      "description": "os.system with user input"
+    }
+  ],
+  "may_find": []
+}

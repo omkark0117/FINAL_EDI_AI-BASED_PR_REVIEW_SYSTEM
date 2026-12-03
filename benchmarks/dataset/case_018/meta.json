@@ -1,0 +1,9 @@
+{
+  "case_id": "case_018",
+  "title": "Discount calculation adds instead of subtracts",
+  "category": "logic_bug",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "dev"
+}

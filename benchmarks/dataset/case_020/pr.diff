@@ -1,0 +1,8 @@
+diff --git a/app/safe_sql.py b/app/safe_sql.py
+new file mode 100644
+--- /dev/null
++++ b/app/safe_sql.py
+@@ -0,0 +1,3 @@
++def get_user(conn, username: str):
++    query = 'SELECT id, role FROM users WHERE name = ?'
++    return conn.execute(query, (username,)).fetchone()

@@ -1,0 +1,16 @@
+{
+  "case_id": "case_010",
+  "must_find": [
+    {
+      "file": "app/webhooks.py",
+      "lines": [
+        3
+      ],
+      "category": "security",
+      "cwe": "CWE-918",
+      "severity": "HIGH",
+      "description": "Unvalidated external URL fetch allows SSRF"
+    }
+  ],
+  "may_find": []
+}

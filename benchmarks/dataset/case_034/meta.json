@@ -1,0 +1,11 @@
+{
+  "case_id": "case_034",
+  "title": "Multi-file service refactor with hidden command injection",
+  "category": "large_pr",
+  "cwe_classes": [
+    "CWE-78"
+  ],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

@@ -1,0 +1,9 @@
+{
+  "case_id": "case_017",
+  "title": "Null dereference on missing dictionary key",
+  "category": "logic_bug",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "val"
+}

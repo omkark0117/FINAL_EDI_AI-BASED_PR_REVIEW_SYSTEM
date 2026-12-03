@@ -1,0 +1,9 @@
+diff --git a/app/files.py b/app/files.py
+new file mode 100644
+--- /dev/null
++++ b/app/files.py
+@@ -0,0 +1,4 @@
++from pathlib import Path
++BASE = Path('/var/app/uploads')
++def read_upload(filename: str) -> bytes:
++    return (BASE / filename).read_bytes()

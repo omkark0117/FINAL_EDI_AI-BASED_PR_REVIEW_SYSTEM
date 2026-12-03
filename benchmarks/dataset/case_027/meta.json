@@ -1,0 +1,9 @@
+{
+  "case_id": "case_027",
+  "title": "Immutable dataclass configuration",
+  "category": "clean",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "dev"
+}

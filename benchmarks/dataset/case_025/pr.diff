@@ -1,0 +1,8 @@
+diff --git a/app/tokens.py b/app/tokens.py
+new file mode 100644
+--- /dev/null
++++ b/app/tokens.py
+@@ -0,0 +1,3 @@
++import secrets
++def issue_nonce() -> str:
++    return secrets.token_urlsafe(32)

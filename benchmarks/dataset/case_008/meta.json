@@ -1,0 +1,11 @@
+{
+  "case_id": "case_008",
+  "title": "Unsafe yaml.load without SafeLoader",
+  "category": "vulnerable",
+  "cwe_classes": [
+    "CWE-502"
+  ],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "val"
+}

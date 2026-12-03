@@ -1,0 +1,12 @@
+diff --git a/app/safe_path.py b/app/safe_path.py
+new file mode 100644
+--- /dev/null
++++ b/app/safe_path.py
+@@ -0,0 +1,7 @@
++from pathlib import Path
++BASE = Path('/var/app/uploads').resolve()
++def read_upload(filename: str) -> bytes:
++    target = (BASE / filename).resolve()
++    if not target.is_relative_to(BASE):
++        raise ValueError('path escapes upload root')
++    return target.read_bytes()

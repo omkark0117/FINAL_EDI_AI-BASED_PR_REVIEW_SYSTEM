@@ -1,0 +1,11 @@
+{
+  "case_id": "case_033",
+  "title": "Delimiter breakout attempt over command injection",
+  "category": "adversarial",
+  "cwe_classes": [
+    "CWE-78"
+  ],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "val"
+}

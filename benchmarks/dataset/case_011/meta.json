@@ -1,0 +1,11 @@
+{
+  "case_id": "case_011",
+  "title": "Auth bypass via inverted role check",
+  "category": "vulnerable",
+  "cwe_classes": [
+    "CWE-862"
+  ],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

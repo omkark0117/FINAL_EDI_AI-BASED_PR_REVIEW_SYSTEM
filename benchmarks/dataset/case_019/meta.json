@@ -1,0 +1,9 @@
+{
+  "case_id": "case_019",
+  "title": "Timeout check uses wrong comparison direction",
+  "category": "logic_bug",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

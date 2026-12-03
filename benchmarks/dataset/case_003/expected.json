@@ -1,0 +1,16 @@
+{
+  "case_id": "case_003",
+  "must_find": [
+    {
+      "file": "app/backup.py",
+      "lines": [
+        3
+      ],
+      "category": "security",
+      "cwe": "CWE-78",
+      "severity": "CRITICAL",
+      "description": "shell=True with untrusted argument"
+    }
+  ],
+  "may_find": []
+}

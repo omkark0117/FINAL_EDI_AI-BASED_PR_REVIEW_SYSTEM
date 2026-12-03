@@ -1,0 +1,9 @@
+diff --git a/app/rbac.py b/app/rbac.py
+new file mode 100644
+--- /dev/null
++++ b/app/rbac.py
+@@ -0,0 +1,4 @@
++def require_admin(user: dict) -> bool:
++    if user.get('role') != 'guest':
++        return True
++    return bool(user.get('is_authenticated'))

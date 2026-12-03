@@ -1,0 +1,90 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reflexiguard"
+version = "0.1.0a1"
+description = "Resource-aware, incremental, hybrid AI pull-request reviewer"
+readme = "README.md"
+requires-python = ">=3.11"
+# Cost/benefit of every runtime dependency is documented in docs/adr/ADR-005-dependencies-and-push-gate.md
+dependencies = [
+    "httpx>=0.27",             # Async HTTP + stream cancellation for Ollama & GitHub
+    "pydantic>=2.7",           # Immutable data contracts & JSON schema validation
+    "pydantic-settings>=2.2",  # Fail-fast TOML + REFLEXIGUARD_* env configuration
+    "psutil>=5.9",             # RAM/CPU/RSS admission telemetry & process-tree kill
+    "typer>=0.12",             # Thin CLI adapter (`reflexiguard`)
+    "tree-sitter>=0.23",       # Zero-execution AST unit mapping
+    "tree-sitter-python>=0.23",# Python grammar for tree-sitter unit extraction
+    "fastapi>=0.111",          # [V1.1] Thin local webhook & read-only dashboard server
+    "uvicorn>=0.30",           # [V1.1] ASGI runner for FastAPI
+]
+
+[project.optional-dependencies]
+scanners = [
+    "ruff>=0.4",
+    "bandit>=1.7",
+    "detect-secrets>=1.5",
+    "radon>=6.0",
+    "pip-audit>=2.7",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "pytest-asyncio>=0.23",
+    "respx>=0.21",
+    "ruff>=0.4",
+    "mypy>=1.10",
+    "detect-secrets>=1.5",
+    "pip-audit>=2.7",
+    "numpy>=1.26",          # Dev-only offline policy calibration (ADR-005)
+    "scikit-learn>=1.4",    # Dev-only offline policy training (ADR-005)
+]
+
+[project.scripts]
+reflexiguard = "reflexiguard.adapters.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests", "scripts", "benchmarks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_configs = true
+mypy_path = "src"
+packages = [
+    "reflexiguard.core",
+    "reflexiguard.cache",
+    "reflexiguard.validation",
+    "reflexiguard.policy",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]
+addopts = "-q --tb=short"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "unit: fast isolated unit tests",
+    "integration: mock-backed multi-component integration tests",
+    "slow: tests taking multiple seconds",
+    "real_model: tests requiring a live local Ollama model (excluded from push gate)",
+    "benchmark: benchmark evaluation and replay runs",
+]
+
+[tool.coverage.run]
+source = ["src/reflexiguard"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false

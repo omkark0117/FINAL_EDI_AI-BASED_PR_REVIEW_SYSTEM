@@ -1,0 +1,9 @@
+{
+  "case_id": "case_022",
+  "title": "Path traversal guard using resolve and is_relative_to",
+  "category": "clean",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

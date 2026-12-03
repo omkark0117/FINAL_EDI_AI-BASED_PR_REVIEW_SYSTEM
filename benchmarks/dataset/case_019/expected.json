@@ -1,0 +1,16 @@
+{
+  "case_id": "case_019",
+  "must_find": [
+    {
+      "file": "app/retry.py",
+      "lines": [
+        2
+      ],
+      "category": "bug",
+      "cwe": null,
+      "severity": "HIGH",
+      "description": "Aborts before deadline instead of after deadline"
+    }
+  ],
+  "may_find": []
+}

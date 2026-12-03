@@ -1,0 +1,16 @@
+{
+  "case_id": "case_008",
+  "must_find": [
+    {
+      "file": "app/loader.py",
+      "lines": [
+        3
+      ],
+      "category": "security",
+      "cwe": "CWE-502",
+      "severity": "HIGH",
+      "description": "yaml.Loader allows arbitrary object construction"
+    }
+  ],
+  "may_find": []
+}

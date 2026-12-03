@@ -1,0 +1,16 @@
+{
+  "case_id": "case_009",
+  "must_find": [
+    {
+      "file": "app/passwords.py",
+      "lines": [
+        3
+      ],
+      "category": "security",
+      "cwe": "CWE-327",
+      "severity": "HIGH",
+      "description": "MD5 without salt for password hashing"
+    }
+  ],
+  "may_find": []
+}

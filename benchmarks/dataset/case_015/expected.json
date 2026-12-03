@@ -1,0 +1,16 @@
+{
+  "case_id": "case_015",
+  "must_find": [
+    {
+      "file": "app/stats.py",
+      "lines": [
+        2
+      ],
+      "category": "bug",
+      "cwe": null,
+      "severity": "MEDIUM",
+      "description": "Empty list causes ZeroDivisionError"
+    }
+  ],
+  "may_find": []
+}

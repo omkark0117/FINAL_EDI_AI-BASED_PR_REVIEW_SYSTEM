@@ -1,0 +1,7 @@
+diff --git a/app/stats.py b/app/stats.py
+new file mode 100644
+--- /dev/null
++++ b/app/stats.py
+@@ -0,0 +1,2 @@
++def mean_latency(samples: list[float]) -> float:
++    return sum(samples) / len(samples)

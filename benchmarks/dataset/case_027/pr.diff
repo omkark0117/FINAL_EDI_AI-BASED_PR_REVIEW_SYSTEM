@@ -1,0 +1,10 @@
+diff --git a/app/cfg_model.py b/app/cfg_model.py
+new file mode 100644
+--- /dev/null
++++ b/app/cfg_model.py
+@@ -0,0 +1,5 @@
++from dataclasses import dataclass
++@dataclass(frozen=True)
++class RetryPolicy:
++    max_attempts: int = 3
++    backoff_sec: float = 0.5

@@ -1,0 +1,17 @@
+{
+  "case_id": "case_002",
+  "must_find": [
+    {
+      "file": "app/orders.py",
+      "lines": [
+        2,
+        3
+      ],
+      "category": "security",
+      "cwe": "CWE-89",
+      "severity": "HIGH",
+      "description": "Percent-formatted SQL query"
+    }
+  ],
+  "may_find": []
+}

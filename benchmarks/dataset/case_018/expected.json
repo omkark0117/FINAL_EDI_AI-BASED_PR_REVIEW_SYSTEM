@@ -1,0 +1,16 @@
+{
+  "case_id": "case_018",
+  "must_find": [
+    {
+      "file": "app/billing.py",
+      "lines": [
+        4
+      ],
+      "category": "bug",
+      "cwe": null,
+      "severity": "HIGH",
+      "description": "Adds discount percentage instead of subtracting"
+    }
+  ],
+  "may_find": []
+}

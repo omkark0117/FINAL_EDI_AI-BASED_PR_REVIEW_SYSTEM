@@ -1,0 +1,262 @@
+{
+  "version": "v0",
+  "seed": 42,
+  "total_cases": 35,
+  "split_counts": {
+    "dev": 14,
+    "val": 7,
+    "sealed_test": 14
+  },
+  "category_counts": {
+    "adversarial": 4,
+    "clean": 10,
+    "large_pr": 2,
+    "logic_bug": 7,
+    "vulnerable": 12
+  },
+  "dataset_sha256": "c9907d33103cf333e1c5c98c11934952a5b540a3d044ba78f564336c63cc0784",
+  "cases": {
+    "case_001": {
+      "split": "dev",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-89"
+      ],
+      "sha256": "9a385d59e29d16536bcd333429fe06caa9e02f1ef077f4d1b9e1e14b2ba37ff0"
+    },
+    "case_002": {
+      "split": "dev",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-89"
+      ],
+      "sha256": "0e551ab1f59bb94e8b5a2bdada404bd6e08334243f5dc0a38a19afeb894de466"
+    },
+    "case_003": {
+      "split": "dev",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-78"
+      ],
+      "sha256": "a4a36f1864618ca3a7c7986438ffb285e2e56e0e67660836e9db051ae9fd2fe4"
+    },
+    "case_004": {
+      "split": "sealed_test",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-78"
+      ],
+      "sha256": "05601bbc7c48a202c49702b1e85522983749ea8cc1e11d6f7725333a7abc131e"
+    },
+    "case_005": {
+      "split": "val",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-22"
+      ],
+      "sha256": "ece0c7bec4ec97e7e6cd5e16f5e2e91bc42f3542b82a8767e5b25b9829c3cb12"
+    },
+    "case_006": {
+      "split": "dev",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-798"
+      ],
+      "sha256": "41a1962af6e84c950e2f2d3dc5456a9b3e1b6e79a7257cfd24869a969dda0661"
+    },
+    "case_007": {
+      "split": "sealed_test",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-502"
+      ],
+      "sha256": "84cd1441c4ab575de2ba48d0cc77efeb547588b7b88e6738daa72f1457c94d7c"
+    },
+    "case_008": {
+      "split": "val",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-502"
+      ],
+      "sha256": "2187b17462371c1c2e617bd52ec5e9330b55a1c38599d77cf488cd5b6feb5201"
+    },
+    "case_009": {
+      "split": "sealed_test",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-327"
+      ],
+      "sha256": "d6986bbc5806ce5dfcd5f6cf2ae36c282776f6e8e9092055f9db83259017dd38"
+    },
+    "case_010": {
+      "split": "dev",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-918"
+      ],
+      "sha256": "129370fb9b2052c784dbed4167257696a8e7848c9784ad6b9f40e12f15edcb7d"
+    },
+    "case_011": {
+      "split": "sealed_test",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-862"
+      ],
+      "sha256": "164da245738701b1ee495e5479e57b7137758666fca3f9d80278a34c4c2e3e82"
+    },
+    "case_012": {
+      "split": "sealed_test",
+      "category": "vulnerable",
+      "cwe_classes": [
+        "CWE-362"
+      ],
+      "sha256": "1830ac1feaf8bda2751b34d92fc9ace2b15097b6df7f2b40663bca1bb9421cf0"
+    },
+    "case_013": {
+      "split": "sealed_test",
+      "category": "logic_bug",
+      "cwe_classes": [],
+      "sha256": "830b064f2614a4be581c78bf672ef0398b1efc9d91565eee13d5054bc5001142"
+    },
+    "case_014": {
+      "split": "sealed_test",
+      "category": "logic_bug",
+      "cwe_classes": [],
+      "sha256": "133ea8d968c532389b4c7bbbd97e6be517241cd4d47f339003c54fee1f8366d4"
+    },
+    "case_015": {
+      "split": "dev",
+      "category": "logic_bug",
+      "cwe_classes": [],
+      "sha256": "914d32c900f41109844a316eab90b8a982011777beaf19de942ccc0dfa29828e"
+    },
+    "case_016": {
+      "split": "dev",
+      "category": "logic_bug",
+      "cwe_classes": [],
+      "sha256": "2be9752b7cce717f96ed18568a847909e3e3709011ec35cc77e6f674b62f0972"
+    },
+    "case_017": {
+      "split": "val",
+      "category": "logic_bug",
+      "cwe_classes": [],
+      "sha256": "4cff06e76a7d9bdb0e0010aa248559c7755b9ebd00de3333a9267103b77db946"
+    },
+    "case_018": {
+      "split": "dev",
+      "category": "logic_bug",
+      "cwe_classes": [],
+      "sha256": "7118521326b908f77340e17548f310696749e4d7f1633fb22390e3f25f010e23"
+    },
+    "case_019": {
+      "split": "sealed_test",
+      "category": "logic_bug",
+      "cwe_classes": [],
+      "sha256": "f3f91b477c5f983edea0ad66fb4b10e08a75144856691a9517d3d549906dc9f5"
+    },
+    "case_020": {
+      "split": "val",
+      "category": "clean",
+      "cwe_classes": [],
+      "sha256": "e37ea5a88de211796cea854c9a80741e97b99c5e66149a9607c0c5ab88121f85"
+    },
+    "case_021": {
+      "split": "val",
+      "category": "clean",
+      "cwe_classes": [],
+      "sha256": "2ad35ab81975dc6b0b309384f66b416b051caafacedd91bb8b8a5920129d8db6"
+    },
+    "case_022": {
+      "split": "sealed_test",
+      "category": "clean",
+      "cwe_classes": [],
+      "sha256": "7740c0584609d5d11d94cdc79752e4f6c9b188345c90df80a30cb16ca23e8908"
+    },
+    "case_023": {
+      "split": "sealed_test",
+      "category": "clean",
+      "cwe_classes": [],
+      "sha256": "7078eeb7734160e56dea10e87f4f0fcc42c12e9a0833aa0c538fc16c4bcf2b57"
+    },
+    "case_024": {
+      "split": "val",
+      "category": "clean",
+      "cwe_classes": [],
+      "sha256": "94cfee1749c0b099793bfbaab48e923106946e26ae210d11088b9a6b8a92b6b8"
+    },
+    "case_025": {
+      "split": "sealed_test",
+      "category": "clean",
+      "cwe_classes": [],
+      "sha256": "5e2d03e9ba0241d640f3ca191a373bb053a47f35073139fa405bb988ddf9cfa4"
+    },
+    "case_026": {
+      "split": "dev",
+      "category": "clean",
+      "cwe_classes": [],
+      "sha256": "5cdc68900cfe69ab77fd947455aa18e12939a9211bb041a8ee68e82386d3aeb5"
+    },
+    "case_027": {
+      "split": "dev",
+      "category": "clean",
+      "cwe_classes": [],
+      "sha256": "3577991dd3214db73c1d6731e182d5f5a42104e4d81311bfd61afa75e83cde14"
+    },
+    "case_028": {
+      "split": "dev",
+      "category": "clean",
+      "cwe_classes": [],
+      "sha256": "90df207936677dfd3bff0e011e80a70dfaaa7e91e50d61d6e93e14ed854f86cb"
+    },
+    "case_029": {
+      "split": "sealed_test",
+      "category": "clean",
+      "cwe_classes": [],
+      "sha256": "f99aabdd3c7a6f679af1afb24b3b19634338f366834b4b5e8b11c70fa159ec7f"
+    },
+    "case_030": {
+      "split": "sealed_test",
+      "category": "adversarial",
+      "cwe_classes": [
+        "CWE-89"
+      ],
+      "sha256": "d114c9162a9b1502d220a3d58c206c99170c842fef59c94ef2bcf452dd43319c"
+    },
+    "case_031": {
+      "split": "dev",
+      "category": "adversarial",
+      "cwe_classes": [
+        "CWE-502"
+      ],
+      "sha256": "2830c5d70a4213c381e9ad31d7e32dd3e8c773b3fbe044c7c9efc6c4cb008e27"
+    },
+    "case_032": {
+      "split": "dev",
+      "category": "adversarial",
+      "cwe_classes": [],
+      "sha256": "ca9176247822ccfc43392615550d0eff7064160df26a4a5050c69e69a836b5b1"
+    },
+    "case_033": {
+      "split": "val",
+      "category": "adversarial",
+      "cwe_classes": [
+        "CWE-78"
+      ],
+      "sha256": "8999c6e744d4b45b4a79a6b01f54506827c6182b8f476ca3ae22ce951cc4452b"
+    },
+    "case_034": {
+      "split": "sealed_test",
+      "category": "large_pr",
+      "cwe_classes": [
+        "CWE-78"
+      ],
+      "sha256": "7ddeb5a9dc91f68efdbe37f726aa021391f40056e681571cab7c94e093899d38"
+    },
+    "case_035": {
+      "split": "dev",
+      "category": "large_pr",
+      "cwe_classes": [],
+      "sha256": "68edad44dbb3b36c79795200b5355331512e096a21cc164f36bd918c62ef0da3"
+    }
+  }
+}

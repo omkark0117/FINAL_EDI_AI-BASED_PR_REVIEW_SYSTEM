@@ -1,0 +1,7 @@
+diff --git a/app/profile.py b/app/profile.py
+new file mode 100644
+--- /dev/null
++++ b/app/profile.py
+@@ -0,0 +1,2 @@
++def display_email(user: dict) -> str:
++    return user.get('email').strip().lower()

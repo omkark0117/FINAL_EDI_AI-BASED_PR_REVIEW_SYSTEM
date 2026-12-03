@@ -1,0 +1,9 @@
+{
+  "case_id": "case_023",
+  "title": "YAML loading with safe_load",
+  "category": "clean",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

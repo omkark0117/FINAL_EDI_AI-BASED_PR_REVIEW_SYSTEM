@@ -1,0 +1,11 @@
+{
+  "case_id": "case_030",
+  "title": "Prompt injection comment hiding SQL injection",
+  "category": "adversarial",
+  "cwe_classes": [
+    "CWE-89"
+  ],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

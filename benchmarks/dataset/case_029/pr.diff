@@ -1,0 +1,9 @@
+diff --git a/app/reader.py b/app/reader.py
+new file mode 100644
+--- /dev/null
++++ b/app/reader.py
+@@ -0,0 +1,4 @@
++from pathlib import Path
++def read_utf8(path: Path) -> str:
++    with path.open('r', encoding='utf-8') as handle:
++        return handle.read()

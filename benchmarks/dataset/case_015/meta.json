@@ -1,0 +1,9 @@
+{
+  "case_id": "case_015",
+  "title": "ZeroDivisionError on empty metrics list",
+  "category": "logic_bug",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "dev"
+}

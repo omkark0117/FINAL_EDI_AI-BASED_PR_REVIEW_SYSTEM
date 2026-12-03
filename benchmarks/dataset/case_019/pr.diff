@@ -1,0 +1,7 @@
+diff --git a/app/retry.py b/app/retry.py
+new file mode 100644
+--- /dev/null
++++ b/app/retry.py
+@@ -0,0 +1,2 @@
++def should_abort(elapsed: float, deadline: float) -> bool:
++    return elapsed < deadline

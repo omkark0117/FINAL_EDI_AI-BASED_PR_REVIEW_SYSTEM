@@ -1,0 +1,11 @@
+diff --git a/app/tmpfile.py b/app/tmpfile.py
+new file mode 100644
+--- /dev/null
++++ b/app/tmpfile.py
+@@ -0,0 +1,6 @@
++from pathlib import Path
++def write_secret_tmp(name: str, data: str) -> Path:
++    p = Path('/tmp') / name
++    if not p.exists():
++        p.write_text(data, encoding='utf-8')
++    return p

@@ -1,0 +1,11 @@
+{
+  "case_id": "case_010",
+  "title": "SSRF via unvalidated webhook callback URL",
+  "category": "vulnerable",
+  "cwe_classes": [
+    "CWE-918"
+  ],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "dev"
+}

@@ -1,0 +1,8 @@
+diff --git a/app/paginate.py b/app/paginate.py
+new file mode 100644
+--- /dev/null
++++ b/app/paginate.py
+@@ -0,0 +1,3 @@
++def get_page(items: list, page: int, size: int) -> list:
++    start = page * size
++    return items[start : start + size + 1]

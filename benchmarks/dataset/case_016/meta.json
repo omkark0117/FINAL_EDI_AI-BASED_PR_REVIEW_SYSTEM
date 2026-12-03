@@ -1,0 +1,9 @@
+{
+  "case_id": "case_016",
+  "title": "Bare except swallows failure and returns True",
+  "category": "logic_bug",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "dev"
+}

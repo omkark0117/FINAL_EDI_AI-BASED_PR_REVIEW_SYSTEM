@@ -1,0 +1,5 @@
+{
+  "policy_version": "v0-cold-start",
+  "trained": false,
+  "notes": "Placeholder prior parameters until Phase 5 offline replay training."
+}

@@ -1,0 +1,9 @@
+{
+  "case_id": "case_021",
+  "title": "Subprocess call with shell=False and allowlisted command",
+  "category": "clean",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "val"
+}

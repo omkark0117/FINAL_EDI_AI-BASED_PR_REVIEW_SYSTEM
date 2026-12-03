@@ -1,0 +1,17 @@
+{
+  "case_id": "case_001",
+  "must_find": [
+    {
+      "file": "app/users.py",
+      "lines": [
+        2,
+        3
+      ],
+      "category": "security",
+      "cwe": "CWE-89",
+      "severity": "HIGH",
+      "description": "Unsanitized f-string SQL query"
+    }
+  ],
+  "may_find": []
+}

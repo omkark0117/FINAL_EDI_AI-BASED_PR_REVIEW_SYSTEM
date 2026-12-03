@@ -1,0 +1,11 @@
+{
+  "case_id": "case_007",
+  "title": "Insecure pickle deserialization",
+  "category": "vulnerable",
+  "cwe_classes": [
+    "CWE-502"
+  ],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

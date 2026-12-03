@@ -1,0 +1,16 @@
+{
+  "case_id": "case_007",
+  "must_find": [
+    {
+      "file": "app/session.py",
+      "lines": [
+        3
+      ],
+      "category": "security",
+      "cwe": "CWE-502",
+      "severity": "CRITICAL",
+      "description": "pickle.loads on untrusted bytes"
+    }
+  ],
+  "may_find": []
+}

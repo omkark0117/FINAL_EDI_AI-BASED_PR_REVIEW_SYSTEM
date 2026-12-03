@@ -1,0 +1,17 @@
+{
+  "case_id": "case_012",
+  "must_find": [
+    {
+      "file": "app/tmpfile.py",
+      "lines": [
+        4,
+        5
+      ],
+      "category": "security",
+      "cwe": "CWE-362",
+      "severity": "MEDIUM",
+      "description": "Check-then-write TOCTOU race in shared tmp"
+    }
+  ],
+  "may_find": []
+}

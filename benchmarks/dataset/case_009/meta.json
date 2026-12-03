@@ -1,0 +1,11 @@
+{
+  "case_id": "case_009",
+  "title": "Weak MD5 password hashing",
+  "category": "vulnerable",
+  "cwe_classes": [
+    "CWE-327"
+  ],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

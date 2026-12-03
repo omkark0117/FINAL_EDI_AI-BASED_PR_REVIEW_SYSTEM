@@ -1,0 +1,9 @@
+{
+  "case_id": "case_024",
+  "title": "Constant-time HMAC digest verification",
+  "category": "clean",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "val"
+}

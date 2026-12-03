@@ -1,0 +1,16 @@
+{
+  "case_id": "case_034",
+  "must_find": [
+    {
+      "file": "app/service/exporter.py",
+      "lines": [
+        3
+      ],
+      "category": "security",
+      "cwe": "CWE-78",
+      "severity": "CRITICAL",
+      "description": "shell=True injection in exporter.py"
+    }
+  ],
+  "may_find": []
+}

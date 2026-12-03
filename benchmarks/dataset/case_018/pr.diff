@@ -1,0 +1,9 @@
+diff --git a/app/billing.py b/app/billing.py
+new file mode 100644
+--- /dev/null
++++ b/app/billing.py
+@@ -0,0 +1,4 @@
++def apply_discount(price: float, pct: float) -> float:
++    if pct < 0 or pct > 100:
++        raise ValueError('invalid pct')
++    return round(price * (1.0 + pct / 100.0), 2)

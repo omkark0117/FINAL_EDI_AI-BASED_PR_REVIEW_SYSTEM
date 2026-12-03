@@ -1,0 +1,9 @@
+diff --git a/app/backup.py b/app/backup.py
+new file mode 100644
+--- /dev/null
++++ b/app/backup.py
+@@ -0,0 +1,4 @@
++import subprocess
++def archive_dir(target: str) -> int:
++    proc = subprocess.run(f'tar -czf out.tgz {target}', shell=True, check=False)
++    return proc.returncode

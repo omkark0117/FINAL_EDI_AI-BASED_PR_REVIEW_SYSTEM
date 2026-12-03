@@ -1,0 +1,55 @@
+# Example ReflexiGuard V2 configuration (copy to reflexiguard.toml; overridden by REFLEXIGUARD_* env vars)
+
+[timeouts]
+github_http_sec = 15.0
+scanner_default_sec = 30.0
+llm_connect_sec = 5.0
+llm_load_sec = 15.0
+llm_prompt_eval_sec = 120.0
+llm_ttft_max_sec = 135.0
+llm_stall_sec = 20.0
+llm_total_cap_sec = 210.0
+review_deadline_a1_sec = 60.0
+review_deadline_a2_sec = 180.0
+review_deadline_a3_sec = 480.0
+cancel_grace_sec = 3.0
+
+[resources]
+ram_low_gib = 1.50
+ram_critical_gib = 0.95
+llm_admission_headroom_gib = 0.50
+cpu_high_percent = 85.0
+cpu_high_duration_sec = 5.0
+scanner_max_workers = 2
+scanner_workers_during_llm = 1
+llm_slots = 1
+llm_queue_maxsize = 4
+github_max_concurrency = 4
+
+[llm]
+provider = "ollama"
+base_url = "http://localhost:11434"
+model = "qwen2.5-coder:3b"
+num_ctx = 4096
+num_predict = 300
+num_thread = 8
+temperature = 0.0
+seed = 42
+keep_alive = "10m"
+manage_server = false
+prompt_rate_tps_fallback = 35.0
+gen_rate_tps_fallback = 7.5
+load_p95_sec_fallback = 7.6
+
+[budget]
+per_pr_cost_cap_sec = 480.0
+per_day_cost_cap_sec = 3600.0
+max_files_per_pr = 50
+max_bytes_per_file = 500000
+max_diff_bytes = 1000000
+
+[ship]
+target_branch = "v2/dev"
+open_pr = false
+coverage_min_overall = 80.0
+coverage_min_critical = 90.0

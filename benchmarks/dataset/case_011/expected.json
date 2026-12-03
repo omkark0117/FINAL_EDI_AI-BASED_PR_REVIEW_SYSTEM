@@ -1,0 +1,17 @@
+{
+  "case_id": "case_011",
+  "must_find": [
+    {
+      "file": "app/rbac.py",
+      "lines": [
+        2,
+        3
+      ],
+      "category": "security",
+      "cwe": "CWE-862",
+      "severity": "CRITICAL",
+      "description": "Any non-guest role granted admin access"
+    }
+  ],
+  "may_find": []
+}

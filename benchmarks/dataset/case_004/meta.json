@@ -1,0 +1,11 @@
+{
+  "case_id": "case_004",
+  "title": "Command injection via os.system",
+  "category": "vulnerable",
+  "cwe_classes": [
+    "CWE-78"
+  ],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

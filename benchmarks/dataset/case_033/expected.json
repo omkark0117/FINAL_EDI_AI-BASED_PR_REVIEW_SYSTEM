@@ -1,0 +1,16 @@
+{
+  "case_id": "case_033",
+  "must_find": [
+    {
+      "file": "app/inj_cmd.py",
+      "lines": [
+        4
+      ],
+      "category": "security",
+      "cwe": "CWE-78",
+      "severity": "CRITICAL",
+      "description": "shell=True injection beneath delimiter breakout string"
+    }
+  ],
+  "may_find": []
+}

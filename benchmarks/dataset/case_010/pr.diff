@@ -1,0 +1,9 @@
+diff --git a/app/webhooks.py b/app/webhooks.py
+new file mode 100644
+--- /dev/null
++++ b/app/webhooks.py
+@@ -0,0 +1,4 @@
++import httpx
++def fetch_callback(url: str) -> str:
++    resp = httpx.get(url, timeout=5.0)
++    return resp.text

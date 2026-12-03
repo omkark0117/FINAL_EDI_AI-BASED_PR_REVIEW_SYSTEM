@@ -1,0 +1,16 @@
+{
+  "case_id": "case_013",
+  "must_find": [
+    {
+      "file": "app/paginate.py",
+      "lines": [
+        3
+      ],
+      "category": "bug",
+      "cwe": null,
+      "severity": "MEDIUM",
+      "description": "Slice returns size + 1 items instead of size"
+    }
+  ],
+  "may_find": []
+}

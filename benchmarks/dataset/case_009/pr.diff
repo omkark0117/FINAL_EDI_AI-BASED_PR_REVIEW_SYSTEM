@@ -1,0 +1,8 @@
+diff --git a/app/passwords.py b/app/passwords.py
+new file mode 100644
+--- /dev/null
++++ b/app/passwords.py
+@@ -0,0 +1,3 @@
++import hashlib
++def hash_password(password: str) -> str:
++    return hashlib.md5(password.encode('utf-8')).hexdigest()

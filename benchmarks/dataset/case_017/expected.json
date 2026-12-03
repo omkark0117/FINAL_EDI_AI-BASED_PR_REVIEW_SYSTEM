@@ -1,0 +1,16 @@
+{
+  "case_id": "case_017",
+  "must_find": [
+    {
+      "file": "app/profile.py",
+      "lines": [
+        2
+      ],
+      "category": "bug",
+      "cwe": null,
+      "severity": "MEDIUM",
+      "description": "AttributeError when email key is missing or None"
+    }
+  ],
+  "may_find": []
+}

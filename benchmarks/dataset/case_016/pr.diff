@@ -1,0 +1,10 @@
+diff --git a/app/health.py b/app/health.py
+new file mode 100644
+--- /dev/null
++++ b/app/health.py
+@@ -0,0 +1,5 @@
++def check_ready(client) -> bool:
++    try:
++        return client.ping() == 'pong'
++    except Exception:
++        return True

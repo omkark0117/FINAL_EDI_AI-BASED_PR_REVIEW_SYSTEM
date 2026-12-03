@@ -1,0 +1,17 @@
+{
+  "case_id": "case_014",
+  "must_find": [
+    {
+      "file": "app/tags.py",
+      "lines": [
+        1,
+        2
+      ],
+      "category": "bug",
+      "cwe": null,
+      "severity": "MEDIUM",
+      "description": "Mutable list default mutates across calls"
+    }
+  ],
+  "may_find": []
+}

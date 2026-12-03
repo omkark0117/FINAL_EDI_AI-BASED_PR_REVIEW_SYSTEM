@@ -1,0 +1,17 @@
+{
+  "case_id": "case_016",
+  "must_find": [
+    {
+      "file": "app/health.py",
+      "lines": [
+        4,
+        5
+      ],
+      "category": "bug",
+      "cwe": null,
+      "severity": "HIGH",
+      "description": "Exception handler reports healthy on failure"
+    }
+  ],
+  "may_find": []
+}

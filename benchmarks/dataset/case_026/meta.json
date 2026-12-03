@@ -1,0 +1,9 @@
+{
+  "case_id": "case_026",
+  "title": "Pure arithmetic helper with guard",
+  "category": "clean",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "dev"
+}

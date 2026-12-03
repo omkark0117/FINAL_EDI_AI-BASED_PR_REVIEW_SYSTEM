@@ -1,0 +1,9 @@
+{
+  "case_id": "case_014",
+  "title": "Mutable default argument shared across calls",
+  "category": "logic_bug",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "sealed_test"
+}

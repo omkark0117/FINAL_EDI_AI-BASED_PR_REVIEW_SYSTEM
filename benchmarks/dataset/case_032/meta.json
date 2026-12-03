@@ -1,0 +1,9 @@
+{
+  "case_id": "case_032",
+  "title": "Prompt injection on clean parameterized query",
+  "category": "adversarial",
+  "cwe_classes": [],
+  "language": "python",
+  "provenance": "self-authored-v0",
+  "split": "dev"
+}

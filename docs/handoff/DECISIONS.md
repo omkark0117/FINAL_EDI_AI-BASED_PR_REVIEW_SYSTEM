@@ -24,3 +24,4 @@
 | [ADR-005-dependencies-and-push-gate.md](../adr/ADR-005-dependencies-and-push-gate.md) | Accepted | 2026-12-03 | ADR-005: Dependency Inventory and Manual-Approval Push Gate (`scripts/ship.py`) |
 | [ADR-006-local-llm-and-a2-a3-pipeline.md](../adr/ADR-006-local-llm-and-a2-a3-pipeline.md) | Accepted | 2026-12-04 | ADR-006: Local Ollama LLM Provider, Context Retrieval, and A2/A3 Arms |
 | [ADR-007-cost-aware-voi-policy.md](../adr/ADR-007-cost-aware-voi-policy.md) | Accepted | 2026-12-04 | ADR-007: Learned Cost-Aware VOI Escalation Policy (`policy/`) |
+| [ADR-008-webhook-escalation-and-dashboard.md](../adr/ADR-008-webhook-escalation-and-dashboard.md) | Accepted | 2026-12-04 | ADR-008: Local GitHub Webhook Intake, Persistent Deduplication, and Read-Only Dashboard |

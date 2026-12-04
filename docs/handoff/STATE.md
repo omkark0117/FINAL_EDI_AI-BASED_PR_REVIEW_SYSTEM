@@ -1,8 +1,8 @@
 # ReflexiGuard V2 — Project State
 
 ## Current Phase & Status
-- **Phase:** Phase 5 — Learned Cost-Aware VOI Escalation Policy Complete (uncommitted on `v2/dev`, awaiting user review & explicit commit/push approval)
-- **Active Branch:** `v2/dev` (base commit `60006f71d4877badeba29d3368e6ee812dcf2f55`; `main` untouched at `68c62e84`)
+- **Phase:** Phase 6 — Webhook Integration, Human Escalation & Read-Only Dashboard Complete (uncommitted on `v2/dev`, awaiting user review & explicit commit/push approval)
+- **Active Branch:** `v2/dev` (base commit `39e34ba97503afec3a47b8285a99574c479b1772`; `main` untouched at `68c62e84`)
 - **V1 Reference:** `C:\Users\DELL\ReflexiCode-Guard` untouched at `70e9db44` (read-only external reference per ADR-002)
 
 ## Completed
@@ -29,11 +29,16 @@
   - Loopback-only `OllamaProvider` (`llm/ollama.py`, `llm/provider.py`), dynamic `LLMTimeEstimator` (`llm/estimator.py`), sandboxed secret-redacted prompts (`llm/prompts/`), JSON repair + grounding (`llm/structured.py`)
   - Tree-sitter caller/callee retrieval (`retrieval/code_index.py`) & SQLite FTS5/BM25 docs retriever (`retrieval/docs.py`)
   - `A2_LIGHT`/`A3_DEEP` stage (`core/llm_stage.py`) integrated into `ReviewOrchestrator`, reproducible `benchmarks/model_bench.py`, and CLI (`ollama`, `benchmark models`) (`ADR-006`, `docs/phase4_llm_and_retrieval.md`)
-- **Phase 5 (Learned Cost-Aware VOI Escalation Policy & Offline Replay — Local Working Tree):**
+- **Phase 5 (Learned Cost-Aware VOI Escalation Policy & Offline Replay — `39e34ba`):**
   - `PolicySettings` in `config/settings.py` & `reflexiguard.toml.example`
   - Pure-Python VOI runtime (`policy/{features,hardrules,estimators,voi,learn,params.json}`) with zero `numpy`/`scikit-learn` runtime imports, 19-feature schema `v1`, authoritative guardrails, `<200` cold-start enforcement, Platt calibration & Beta posteriors (`ADR-007`)
   - `core/policy_stage.py`, `ReviewOrchestrator` `--depth auto` (`route_with_policy=True`) integration, `ReviewPublisher` + `GitHubClient` human escalation (`A4_ESCALATE` label/reviewers/summary), and SQLite `DecisionRecord` persistence (`cache/store.py`)
   - Offline benchmark replay & ablations (`benchmarks/policy_eval.py` on `dev`/`val` ONLY; `sealed_test` guarded), CLI `policy {status,validate,train,replay,decisions}` (`docs/phase5_policy_and_eval.md`)
+- **Phase 6 (GitHub Webhooks, Escalation Accounting & Read-Only Dashboard — Local Working Tree):**
+  - `ServerSettings` & `GitHubSettings.webhook_secret` (`config/settings.py`, `reflexiguard.toml.example`)
+  - SQLite `SCHEMA_VERSION = 2` adding `webhook_deliveries`, atomic delivery claim/dedupe, crash recovery, and dashboard read queries (`cache/{migrations,store}.py`)
+  - FastAPI service (`adapters/{app,webhook,dashboard}.py`) & `reflexiguard serve` CLI (`adapters/cli.py`): constant-time HMAC-SHA256 verification, payload size limits, bounded async queue (`HTTP 202`/`503`), stale-SHA supersession, read-only XSS-escaped monitor (`ADR-008`, `docs/phase6_webhook_and_dashboard.md`)
+  - `PublishSummary` & `ReviewOrchestrator` escalation attempt/success/error tracking + non-crashing publish guard (`github/publisher.py`, `core/orchestrator.py`)
 
 ## Environment Facts
 - OS: Windows 11 (`i5-1334U`, 10 cores / 12 threads, 15.69 GiB RAM)
@@ -41,22 +46,22 @@
 - Ollama: `0.40.19` (`qwen2.5-coder:3b`, `qwen2.5-coder:7b`)
 
 ## Known Issues & Open Decisions
-- Phase 5 implementation is local in the `v2/dev` working tree (uncommitted/unpushed pending user review and explicit approval).
+- Phase 6 implementation is local in the `v2/dev` working tree (uncommitted/unpushed pending user review and explicit approval).
 - Bundled `src/reflexiguard/policy/params.json` remains in conservative `COLD_START` status because Benchmark v0 `dev`+`val` holds fewer than `200` (`cold_start_min_samples`) labeled units (`14 dev + 7 val` PR cases).
 - Static dependency scanning supports pinned `requirements*.txt` (`--no-deps --disable-pip`); lockfiles/non-requirements manifests and unpinned specs report `PARTIAL`/`UNSUPPORTED`.
 
 ## Deterministic Repo Snapshot
 <!-- AUTO-GENERATED:START -->
-- **Branch / HEAD:** `v2/dev` @ `60006f7`
-- **ADRs Recorded:** 7
-- **Python Modules in `src/`:** 61
+- **Branch / HEAD:** `v2/dev` @ `39e34ba`
+- **ADRs Recorded:** 8
+- **Python Modules in `src/`:** 62
 - **Recent Commits:**
 ```text
+39e34ba feat(phase5): implement learned cost-aware VOI escalation policy
 60006f7 feat(phase4): implement local Ollama A2/A3 review, retrieval, and benchmarking
 1ec7f75 feat(phase3): implement deterministic static PR review pipeline
 1602287 fix(phase2.1): harden sqlite concurrency and resource cleanup
 f80db64 feat(phase2): implement deadline, resource manager, scheduler, obs, and sqlite cache
-aa46fd1 feat(phase1): establish architecture, contracts, benchmark v0, and push gate
 ```
 - **Working Tree (`git status -sb`):**
 ```text
@@ -67,25 +72,19 @@ aa46fd1 feat(phase1): establish architecture, contracts, benchmark v0, and push 
  M docs/handoff/STATE.md
  M reflexiguard.toml.example
  M src/reflexiguard/adapters/cli.py
+ M src/reflexiguard/adapters/dashboard.py
+ M src/reflexiguard/adapters/webhook.py
+ M src/reflexiguard/cache/migrations/__init__.py
  M src/reflexiguard/cache/store.py
  M src/reflexiguard/config/settings.py
  M src/reflexiguard/core/orchestrator.py
- M src/reflexiguard/github/client.py
  M src/reflexiguard/github/publisher.py
- M src/reflexiguard/policy/__init__.py
- M src/reflexiguard/policy/estimators.py
- M src/reflexiguard/policy/features.py
- M src/reflexiguard/policy/hardrules.py
- M src/reflexiguard/policy/learn.py
- M src/reflexiguard/policy/params.json
- M src/reflexiguard/policy/voi.py
-?? benchmarks/policy_eval.py
-?? docs/adr/ADR-007-cost-aware-voi-policy.md
-?? docs/handoff/STANDING_ORDERS.md
-?? docs/phase5_policy_and_eval.md
-?? src/reflexiguard/core/policy_stage.py
-?? tests/test_policy_estimators_voi_and_learn.py
-?? tests/test_policy_features_and_hardrules.py
-?? tests/test_policy_replay_orchestrator_and_cli.py
+ M tests/test_cache.py
+?? docs/adr/ADR-008-webhook-escalation-and-dashboard.md
+?? docs/phase6_webhook_and_dashboard.md
+?? src/reflexiguard/adapters/app.py
+?? tests/test_dashboard.py
+?? tests/test_webhook.py
+?? tests/test_webhook_e2e_and_escalation.py
 ```
 <!-- AUTO-GENERATED:END -->

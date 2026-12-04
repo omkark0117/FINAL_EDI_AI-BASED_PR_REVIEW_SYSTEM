@@ -70,3 +70,18 @@ max_review_depth = "A3"
 uncertain_prob_low = 0.35
 uncertain_prob_high = 0.65
 exploration_epsilon = 0.0
+
+[github]
+api_url = "https://api.github.com"
+escalation_label = "needs-human-review"
+codeowners_fallback = []
+# Default env var checked for HMAC verification is GITHUB_WEBHOOK_SECRET
+
+[server]
+host = "127.0.0.1"
+port = 8080
+max_webhook_bytes = 1048576
+webhook_dry_run = false
+skip_draft_prs = true
+review_queue_maxsize = 8
+review_concurrency = 1

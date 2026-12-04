@@ -1054,6 +1054,48 @@ def policy_decisions(
             )
 
 
+@app.command("serve")
+def serve(
+    host: Annotated[
+        str | None,
+        typer.Option("--host", help="Bind host address (defaults to server.host, 127.0.0.1)."),
+    ] = None,
+    port: Annotated[
+        int | None,
+        typer.Option("--port", min=1, max=65535, help="Bind port (defaults to server.port, 8080)."),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run/--publish",
+            help="Override server webhook publishing mode to dry-run preview.",
+        ),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+) -> None:
+    """Run local FastAPI GitHub webhook receiver and read-only monitoring dashboard."""
+    import uvicorn
+
+    from reflexiguard.adapters.app import create_app
+
+    settings = _load_effective_settings(config)
+    if dry_run:
+        settings = settings.model_copy(
+            update={"server": settings.server.model_copy(update={"webhook_dry_run": True})}
+        )
+    target_host = host or settings.server.host
+    target_port = port or settings.server.port
+    fastapi_app = create_app(settings=settings)
+    typer.echo(
+        f"Starting ReflexiGuard webhook & read-only dashboard at "
+        f"http://{target_host}:{target_port}/dashboard"
+    )
+    uvicorn.run(fastapi_app, host=target_host, port=target_port, log_level="info")
+
+
 def main() -> None:
     """Console script entrypoint for `reflexiguard`."""
     app()

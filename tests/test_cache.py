@@ -16,6 +16,7 @@ from reflexiguard.cache.keys import (
     normalize_newlines,
     sha256_text,
 )
+from reflexiguard.cache.migrations import SCHEMA_VERSION
 from reflexiguard.cache.store import SQLiteStore
 from reflexiguard.core.errors import CacheIntegrityError
 
@@ -62,7 +63,7 @@ def test_sqlite_store_migrations_ttl_dismissal_and_fts5(tmp_path: Path) -> None:
     db_path = tmp_path / "rg.db"
 
     with SQLiteStore(db_path, clock=lambda: now["t"]) as store:
-        assert store.schema_version == 1
+        assert store.schema_version == SCHEMA_VERSION
 
         # File hashes
         store.upsert_file_hash(
@@ -174,9 +175,9 @@ def test_sqlite_store_corrupt_db_raises_integrity_error(tmp_path: Path) -> None:
 def test_sqlite_store_reopen_idempotent_and_rejects_newer_schema(tmp_path: Path) -> None:
     db_path = tmp_path / "reopen.db"
     with SQLiteStore(db_path) as s1:
-        assert s1.schema_version == 1
+        assert s1.schema_version == SCHEMA_VERSION
     with SQLiteStore(db_path) as s2:
-        assert s2.schema_version == 1
+        assert s2.schema_version == SCHEMA_VERSION
 
     conn = sqlite3.connect(str(db_path))
     conn.execute("PRAGMA user_version = 99")
@@ -324,3 +325,44 @@ def test_sqlite_store_concurrent_readers_and_writers(tmp_path: Path) -> None:
         store.close()
         # Idempotent close check
         store.close()
+
+
+@pytest.mark.unit
+def test_sqlite_v1_migrates_to_v2_and_webhook_deliveries(tmp_path: Path) -> None:
+    from reflexiguard.cache.migrations import _CORE_TABLES_DDL
+
+    db_path = tmp_path / "v1_upgrade.db"
+    conn = sqlite3.connect(str(db_path))
+    for ddl in _CORE_TABLES_DDL:
+        conn.execute(ddl)
+    conn.execute(
+        "INSERT INTO file_hashes(repo, head_sha, path, content_sha256, ast_sha256, updated_at) "
+        "VALUES ('o/r', 's1', 'a.py', 'c1', NULL, 100.0)"
+    )
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+
+    with SQLiteStore(db_path) as store:
+        assert store.schema_version == SCHEMA_VERSION
+        assert store.get_file_hash(repo="o/r", head_sha="s1", path="a.py") is not None
+        claimed, _ = store.claim_webhook_delivery(
+            delivery_id="d-mig-1",
+            event_type="pull_request",
+            action="opened",
+            repo="o/r",
+            pr_number=1,
+            head_sha="s1",
+        )
+        assert claimed is True
+        dup, existing = store.claim_webhook_delivery(
+            delivery_id="d-mig-1",
+            event_type="pull_request",
+            action="opened",
+            repo="o/r",
+            pr_number=1,
+            head_sha="s1",
+        )
+        assert dup is False and existing is not None and existing["status"] == "queued"
+        health = store.check_health()
+        assert health["ok"] is True and health["deliveries_count"] == 1

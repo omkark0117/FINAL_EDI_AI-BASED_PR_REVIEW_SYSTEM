@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,7 @@ from reflexiguard.obs.report import write_perf_report
 from reflexiguard.resources.manager import ResourceManager
 from reflexiguard.resources.scheduler import PriorityTaskScheduler
 from reflexiguard.validation.dedupe import deduplicate_findings
+from reflexiguard.validation.findings import redact_secret_text
 
 
 def _status_from_gh_file(raw_status: str) -> FileChangeStatus:
@@ -136,6 +138,8 @@ class ReviewOrchestrator:
         dry_run: bool = True,
         deadline: Deadline | None = None,
         write_report: bool = False,
+        expected_head_sha: str | None = None,
+        stale_sha_checker: Callable[[str], bool] | None = None,
     ) -> ReviewResult:
         """Execute a full bounded A0-A4 review on a GitHub Pull Request."""
         policy_active, effective_arm, active_deadline, mode_label = self._resolve_execution_mode(
@@ -283,10 +287,17 @@ class ReviewOrchestrator:
                     started_wall=started_wall,
                     started_mono=started_mono,
                     write_report=write_report,
+                    stale_sha_checker=(
+                        lambda sha: (
+                            (expected_head_sha is not None and sha != expected_head_sha)
+                            or (stale_sha_checker is not None and stale_sha_checker(sha))
+                        )
+                    ),
                 )
             return result
 
-        singleflight_key = f"review:{owner}/{repo}#{pr_number}:{mode_label}"
+        sha_scope = expected_head_sha or "latest"
+        singleflight_key = f"review:{owner}/{repo}#{pr_number}:{mode_label}:{sha_scope}"
         return await self._scheduler.run_singleflight(singleflight_key, _execute)
 
     async def review_local_diff(
@@ -560,6 +571,130 @@ class ReviewOrchestrator:
             escalation_reasons,
         )
 
+    async def _publish_safely(
+        self,
+        *,
+        preliminary: ReviewResult,
+        inline_candidates: tuple[Finding, ...],
+        client: GitHubClient | None,
+        dry_run: bool,
+        arm: Arm,
+        deadline: Deadline,
+        stale_sha_checker: Callable[[str], bool] | None,
+        partial_reasons: list[str],
+    ) -> tuple[PublishSummary, StageResult]:
+        pub_start = time.monotonic()
+        if stale_sha_checker is not None and stale_sha_checker(preliminary.pr.head_sha):
+            partial_reasons.append("stale_head_sha_superseded")
+            summary = PublishSummary(
+                dry_run=True,
+                published_inline=0,
+                skipped_duplicate=0,
+                stale_existing=0,
+                summary_action="superseded_skipped",
+            )
+            stage = StageResult(
+                name="publish",
+                arm=arm,
+                status=ReviewStatus.PARTIAL,
+                duration_sec=max(0.0, time.monotonic() - pub_start),
+                reason="stale_head_sha_superseded",
+            )
+            return summary, stage
+
+        publisher = ReviewPublisher(
+            client=client,
+            store=self._store,
+            dry_run=dry_run,
+            escalation_label=self._settings.github.escalation_label,
+            fallback_reviewers=self._settings.github.codeowners_fallback,
+        )
+        try:
+            summary = await publisher.publish(
+                preliminary,
+                inline_candidates=inline_candidates,
+                deadline=deadline,
+            )
+            if summary.escalation_errors:
+                partial_reasons.append(f"escalation_partial:{';'.join(summary.escalation_errors)}")
+            stage_status = (
+                ReviewStatus.PARTIAL if summary.escalation_errors else ReviewStatus.COMPLETE
+            )
+            stage = StageResult(
+                name="publish",
+                arm=arm,
+                status=stage_status,
+                duration_sec=max(0.0, time.monotonic() - pub_start),
+                reason="; ".join(summary.escalation_errors) if summary.escalation_errors else None,
+            )
+            return summary, stage
+        except GitHubAPIError as exc:
+            reason = redact_secret_text(f"publish_failed:{exc.code or exc}")
+            partial_reasons.append(reason)
+            summary = PublishSummary(
+                dry_run=dry_run,
+                published_inline=0,
+                skipped_duplicate=0,
+                stale_existing=0,
+                summary_action="publish_failed",
+                escalation_attempted=preliminary.escalated_to_human,
+                escalation_succeeded=False,
+                escalation_errors=(reason,),
+            )
+            stage = StageResult(
+                name="publish",
+                arm=arm,
+                status=ReviewStatus.PARTIAL,
+                duration_sec=max(0.0, time.monotonic() - pub_start),
+                reason=reason,
+            )
+            return summary, stage
+
+    @staticmethod
+    def _build_safe_run_summary(
+        *,
+        final_result: ReviewResult,
+        arm_label: str,
+        pub_summary: PublishSummary,
+    ) -> dict[str, Any]:
+        sev_counts = Counter(f.severity.value for f in final_result.findings)
+        arm_dist = Counter(d.chosen_arm.value for d in final_result.decisions)
+        if not arm_dist:
+            arm_dist[arm_label] = 1
+        findings_preview = [
+            {
+                "fingerprint": f.fingerprint,
+                "source": f.source.value,
+                "rule_id": f.rule_id,
+                "category": f.category,
+                "severity": f.severity.value,
+                "confidence": f.confidence,
+                "file": f.file,
+                "line_start": f.line_start,
+                "line_end": f.line_end,
+                "message": redact_secret_text(f.message)[:240],
+            }
+            for f in final_result.findings[:50]
+        ]
+        return {
+            "findings": len(final_result.findings),
+            "dropped": final_result.dropped_findings,
+            "arm": arm_label,
+            "arm_distribution": dict(sorted(arm_dist.items())),
+            "severity_counts": dict(sorted(sev_counts.items())),
+            "findings_preview": findings_preview,
+            "escalated_to_human": final_result.escalated_to_human,
+            "escalation_reasons": list(final_result.escalation_reasons),
+            "escalation_attempted": pub_summary.escalation_attempted,
+            "escalation_succeeded": pub_summary.escalation_succeeded,
+            "escalation_errors": list(pub_summary.escalation_errors),
+            "published_inline": pub_summary.published_inline,
+            "summary_action": pub_summary.summary_action,
+            "decisions_count": len(final_result.decisions),
+            "partial_reasons": list(final_result.partial_reasons),
+            "timings": dict(final_result.timings),
+        }
+
     async def _run_pipeline_and_finalize(
         self,
         *,
@@ -582,6 +717,7 @@ class ReviewOrchestrator:
         started_wall: float,
         started_mono: float,
         write_report: bool,
+        stale_sha_checker: Callable[[str], bool] | None = None,
     ) -> ReviewResult:
         pipeline = StaticAnalysisPipeline(
             settings=self._settings,
@@ -675,36 +811,29 @@ class ReviewOrchestrator:
             timings={"total_review_sec": max(0.0, time.monotonic() - started_mono)},
         )
 
-        pub_start = time.monotonic()
-        publisher = ReviewPublisher(
-            client=client,
-            store=self._store,
-            dry_run=dry_run,
-            escalation_label=self._settings.github.escalation_label,
-            fallback_reviewers=self._settings.github.codeowners_fallback,
-        )
-        pub_summary = await publisher.publish(
-            preliminary,
+        pub_summary, pub_stage = await self._publish_safely(
+            preliminary=preliminary,
             inline_candidates=tuple(combined_inline),
+            client=client,
+            dry_run=dry_run,
+            arm=arm,
             deadline=deadline,
+            stale_sha_checker=stale_sha_checker,
+            partial_reasons=partial_reasons,
         )
         self.last_publish_summary = pub_summary
-        stages.append(
-            StageResult(
-                name="publish",
-                arm=arm,
-                status=ReviewStatus.COMPLETE,
-                duration_sec=max(0.0, time.monotonic() - pub_start),
-            )
-        )
+        stages.append(pub_stage)
 
         total_sec = max(0.0, time.monotonic() - started_mono)
         metrics.record_timing("total_review_sec", total_sec)
         sample = self._resources.sample_once()
         metrics.set_gauge("available_ram_min_gib", sample.available_ram_gib)
 
+        final_status = ReviewStatus.PARTIAL if partial_reasons else ReviewStatus.COMPLETE
         final_result = preliminary.model_copy(
             update={
+                "status": final_status,
+                "partial_reasons": tuple(partial_reasons),
                 "stages": tuple(stages),
                 "timings": {
                     "total_review_sec": round(total_sec, 4),
@@ -722,26 +851,26 @@ class ReviewOrchestrator:
             dropped=final_result.dropped_findings,
             decisions=len(final_result.decisions),
             escalated_to_human=final_result.escalated_to_human,
+            escalation_attempted=pub_summary.escalation_attempted,
+            escalation_succeeded=pub_summary.escalation_succeeded,
             dry_run=pub_summary.dry_run,
             published_inline=pub_summary.published_inline,
             skipped_duplicate=pub_summary.skipped_duplicate,
         )
 
         if self._store is not None:
+            arm_label = "auto" if route_with_policy else arm.value
             self._store.record_run(
                 run_id=run_id,
                 repo=repo_slug,
                 pr_number=pr_ctx.pr_number,
                 head_sha=pr_ctx.head_sha,
                 status=final_result.status.value,
-                summary_payload={
-                    "findings": len(final_result.findings),
-                    "dropped": final_result.dropped_findings,
-                    "arm": "auto" if route_with_policy else arm.value,
-                    "escalated_to_human": final_result.escalated_to_human,
-                    "decisions_count": len(final_result.decisions),
-                    "partial_reasons": list(final_result.partial_reasons),
-                },
+                summary_payload=self._build_safe_run_summary(
+                    final_result=final_result,
+                    arm_label=arm_label,
+                    pub_summary=pub_summary,
+                ),
                 started_at=started_wall,
                 finished_at=time.time(),
             )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _CORE_TABLES_DDL: tuple[str, ...] = (
     """
@@ -136,6 +136,29 @@ _CORE_TABLES_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_metrics_run ON metrics(run_id)",
 )
 
+_V2_TABLES_DDL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS webhook_deliveries (
+        delivery_id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        action TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        head_sha TEXT NOT NULL,
+        status TEXT NOT NULL,
+        run_id TEXT,
+        error_summary TEXT,
+        received_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_deliveries_pr "
+        "ON webhook_deliveries(repo, pr_number, head_sha)"
+    ),
+    "CREATE INDEX IF NOT EXISTS idx_deliveries_updated ON webhook_deliveries(updated_at DESC)",
+)
+
 
 def probe_fts5(conn: sqlite3.Connection) -> bool:
     """Return True if SQLite FTS5 virtual tables are supported at runtime."""
@@ -156,16 +179,20 @@ def apply_migrations(conn: sqlite3.Connection) -> tuple[int, bool]:
         raise RuntimeError(
             f"Database schema version {current} is newer than supported {SCHEMA_VERSION}."
         )
-    if current < 1:
+    if current < SCHEMA_VERSION:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            for ddl in _CORE_TABLES_DDL:
-                conn.execute(ddl)
-            if fts5:
-                conn.execute(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS repo_docs_fts "
-                    "USING fts5(doc_id UNINDEXED, repo UNINDEXED, heading, content)"
-                )
+            if current < 1:
+                for ddl in _CORE_TABLES_DDL:
+                    conn.execute(ddl)
+                if fts5:
+                    conn.execute(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS repo_docs_fts "
+                        "USING fts5(doc_id UNINDEXED, repo UNINDEXED, heading, content)"
+                    )
+            if current < 2:
+                for ddl in _V2_TABLES_DDL:
+                    conn.execute(ddl)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
         except Exception:

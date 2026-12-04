@@ -516,3 +516,267 @@ class SQLiteStore:
             ).fetchall()
         )
         return [dict(r) for r in rows]
+
+    # --- Webhook deliveries & dashboard telemetry ---
+    def claim_webhook_delivery(
+        self,
+        *,
+        delivery_id: str,
+        event_type: str,
+        action: str,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        initial_status: str = "queued",
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Atomically claim a webhook delivery ID, allowing retries only after failure."""
+        now = self._clock()
+        retriable = ("failed", "rejected_saturated", "rejected_resource")
+
+        def _tx(conn: sqlite3.Connection) -> tuple[bool, dict[str, Any] | None]:
+            existing = conn.execute(
+                "SELECT * FROM webhook_deliveries WHERE delivery_id=?",
+                (delivery_id,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO webhook_deliveries(
+                        delivery_id, event_type, action, repo, pr_number, head_sha,
+                        status, run_id, error_summary, received_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+                    """,
+                    (
+                        delivery_id,
+                        event_type,
+                        action,
+                        repo,
+                        pr_number,
+                        head_sha,
+                        initial_status,
+                        now,
+                        now,
+                    ),
+                )
+                return True, None
+
+            existing_dict = dict(existing)
+            if str(existing_dict.get("status", "")) in retriable:
+                conn.execute(
+                    """
+                    UPDATE webhook_deliveries
+                    SET action=?, head_sha=?, status=?, run_id=NULL,
+                        error_summary=NULL, updated_at=?
+                    WHERE delivery_id=?
+                    """,
+                    (action, head_sha, initial_status, now, delivery_id),
+                )
+                return True, existing_dict
+            return False, existing_dict
+
+        res: tuple[bool, dict[str, Any] | None] = self._run_write(_tx)
+        return res
+
+    def update_webhook_delivery(
+        self,
+        *,
+        delivery_id: str,
+        status: str,
+        run_id: str | None = None,
+        error_summary: str | None = None,
+    ) -> None:
+        """Update persisted webhook delivery state."""
+        now = self._clock()
+        self._run_write(
+            lambda c: c.execute(
+                """
+                UPDATE webhook_deliveries
+                SET status=?,
+                    run_id=COALESCE(?, run_id),
+                    error_summary=?,
+                    updated_at=?
+                WHERE delivery_id=?
+                """,
+                (status, run_id, error_summary, now, delivery_id),
+            )
+        )
+
+    def get_webhook_delivery(self, delivery_id: str) -> dict[str, Any] | None:
+        """Return one persisted webhook delivery row if present."""
+        row = self._run_read(
+            lambda c: c.execute(
+                "SELECT * FROM webhook_deliveries WHERE delivery_id=?",
+                (delivery_id,),
+            ).fetchone()
+        )
+        return dict(row) if row is not None else None
+
+    def list_webhook_deliveries(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """List recent webhook deliveries ordered newest first."""
+        rows = self._run_read(
+            lambda c: c.execute(
+                "SELECT * FROM webhook_deliveries ORDER BY received_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        )
+        return [dict(r) for r in rows]
+
+    def mark_stale_deliveries_failed(self) -> int:
+        """Mark interrupted queued/running deliveries as failed so retries recover safely."""
+        now = self._clock()
+
+        def _tx(conn: sqlite3.Connection) -> int:
+            cur = conn.execute(
+                """
+                UPDATE webhook_deliveries
+                SET status='failed',
+                    error_summary='interrupted_previous_process',
+                    updated_at=?
+                WHERE status IN ('queued', 'running')
+                """,
+                (now,),
+            )
+            return int(cur.rowcount)
+
+        cnt: int = self._run_write(_tx)
+        return cnt
+
+    def list_runs(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """List recorded review runs ordered newest first."""
+        rows = self._run_read(
+            lambda c: c.execute(
+                "SELECT * FROM runs ORDER BY started_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        )
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            d = dict(row)
+            try:
+                parsed = json.loads(str(d.get("summary_json") or "{}"))
+            except json.JSONDecodeError:
+                parsed = {}
+            d["summary"] = parsed if isinstance(parsed, dict) else {}
+            out.append(d)
+        return out
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        """Fetch one recorded review run by ID."""
+        row = self._run_read(
+            lambda c: c.execute(
+                "SELECT * FROM runs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+        )
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            parsed = json.loads(str(d.get("summary_json") or "{}"))
+        except json.JSONDecodeError:
+            parsed = {}
+        d["summary"] = parsed if isinstance(parsed, dict) else {}
+        return d
+
+    def list_metrics(self, *, run_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        """Return persisted scalar metrics ordered newest first."""
+        if run_id is not None:
+            rows = self._run_read(
+                lambda c: c.execute(
+                    "SELECT run_id, metric_name, metric_value, recorded_at "
+                    "FROM metrics WHERE run_id=? ORDER BY id DESC LIMIT ?",
+                    (run_id, limit),
+                ).fetchall()
+            )
+        else:
+            rows = self._run_read(
+                lambda c: c.execute(
+                    "SELECT run_id, metric_name, metric_value, recorded_at "
+                    "FROM metrics ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            )
+        return [dict(r) for r in rows]
+
+    def count_runs_by_status(self) -> dict[str, int]:
+        """Return total review runs grouped by status."""
+        rows = self._run_read(
+            lambda c: c.execute(
+                "SELECT status, COUNT(*) AS cnt FROM runs GROUP BY status"
+            ).fetchall()
+        )
+        return {str(r["status"]): int(r["cnt"]) for r in rows}
+
+    def list_recent_errors(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Collect recent failed/partial runs and failed webhook deliveries for diagnostics."""
+        run_rows = self._run_read(
+            lambda c: c.execute(
+                "SELECT run_id, repo, pr_number, status, summary_json, started_at "
+                "FROM runs WHERE status IN ('FAILED', 'PARTIAL') "
+                "ORDER BY started_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        )
+        del_rows = self._run_read(
+            lambda c: c.execute(
+                "SELECT delivery_id, repo, pr_number, status, error_summary, updated_at "
+                "FROM webhook_deliveries "
+                "WHERE status IN ('failed', 'rejected_saturated', 'rejected_resource') "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        )
+        items: list[dict[str, Any]] = []
+        for r in run_rows:
+            try:
+                summary = json.loads(str(r["summary_json"] or "{}"))
+            except json.JSONDecodeError:
+                summary = {}
+            partials = summary.get("partial_reasons") or []
+            items.append(
+                {
+                    "kind": "review_run",
+                    "id": str(r["run_id"]),
+                    "repo": str(r["repo"]),
+                    "pr_number": int(r["pr_number"]),
+                    "status": str(r["status"]),
+                    "detail": "; ".join(str(x) for x in partials[:3]) or str(r["status"]),
+                    "timestamp": float(r["started_at"]),
+                }
+            )
+        for d in del_rows:
+            items.append(
+                {
+                    "kind": "webhook_delivery",
+                    "id": str(d["delivery_id"]),
+                    "repo": str(d["repo"]),
+                    "pr_number": int(d["pr_number"]),
+                    "status": str(d["status"]),
+                    "detail": str(d["error_summary"] or d["status"]),
+                    "timestamp": float(d["updated_at"]),
+                }
+            )
+        items.sort(key=lambda x: float(x["timestamp"]), reverse=True)
+        return items[:limit]
+
+    def check_health(self) -> dict[str, Any]:
+        """Verify database read connectivity and return high-level counts."""
+
+        def _probe(conn: sqlite3.Connection) -> tuple[int, int]:
+            conn.execute("SELECT 1").fetchone()
+            runs_row = conn.execute("SELECT COUNT(*) AS cnt FROM runs").fetchone()
+            del_row = conn.execute("SELECT COUNT(*) AS cnt FROM webhook_deliveries").fetchone()
+            return (
+                int(runs_row["cnt"]) if runs_row else 0,
+                int(del_row["cnt"]) if del_row else 0,
+            )
+
+        runs_cnt, deliveries_cnt = self._run_read(_probe)
+        return {
+            "ok": True,
+            "schema_version": self.schema_version,
+            "fts5_available": self.fts5_available,
+            "runs_count": runs_cnt,
+            "deliveries_count": deliveries_cnt,
+        }

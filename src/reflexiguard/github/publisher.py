@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from reflexiguard.core.deadline import Deadline
 from reflexiguard.core.errors import GitHubAPIError
 from reflexiguard.core.models import Finding, ReviewResult, ReviewStatus, Severity
 from reflexiguard.github.client import GitHubClient
+from reflexiguard.validation.findings import redact_secret_text
 from reflexiguard.validation.fingerprint import (
     extract_fingerprints_from_body,
     format_fingerprint_marker,
@@ -34,6 +34,9 @@ class PublishSummary:
     comment_ids: tuple[int, ...] = ()
     summary_body: str = ""
     escalation_applied: bool = False
+    escalation_attempted: bool = False
+    escalation_succeeded: bool = False
+    escalation_errors: tuple[str, ...] = ()
 
 
 class ReviewPublisher:
@@ -151,18 +154,26 @@ class ReviewPublisher:
         result: ReviewResult,
         existing_escalation_fps: set[str],
         deadline: Deadline | None,
-    ) -> bool:
-        """Idempotently apply escalation label and fallback reviewers on GitHub."""
+    ) -> tuple[bool, bool, tuple[str, ...]]:
+        """Idempotently apply escalation label and fallback reviewers on GitHub.
+
+        Returns `(attempted, succeeded, errors)` and never reports `succeeded=True`
+        if any escalation API write fails.
+        """
         if not result.escalated_to_human or self._client is None:
-            return False
+            return False, False, ()
 
         repo_slug = f"{result.pr.owner}/{result.pr.repo}"
-        applied = False
+        attempted = False
+        any_succeeded = False
+        had_failure = False
+        errors: list[str] = []
 
         label = self._escalation_label.strip()
         label_fp = sha256_text(f"escalation:label:{repo_slug}#{result.pr.pr_number}:{label}")
         if label and label_fp not in existing_escalation_fps:
-            with contextlib.suppress(GitHubAPIError):
+            attempted = True
+            try:
                 await self._client.add_issue_labels(
                     result.pr.owner,
                     result.pr.repo,
@@ -170,7 +181,7 @@ class ReviewPublisher:
                     [label],
                     deadline=deadline,
                 )
-                applied = True
+                any_succeeded = True
                 if self._store is not None:
                     self._store.upsert_published_finding(
                         fingerprint=label_fp,
@@ -181,6 +192,9 @@ class ReviewPublisher:
                         head_sha=result.pr.head_sha,
                         status="escalation",
                     )
+            except GitHubAPIError as exc:
+                had_failure = True
+                errors.append(redact_secret_text(f"label_failed:{exc.code or exc}"))
 
         author_lc = result.pr.author.strip().lstrip("@").lower()
         clean_revs = list(
@@ -197,7 +211,8 @@ class ReviewPublisher:
             not in existing_escalation_fps
         ]
         if pending_revs:
-            with contextlib.suppress(GitHubAPIError):
+            attempted = True
+            try:
                 await self._client.request_pull_request_reviewers(
                     result.pr.owner,
                     result.pr.repo,
@@ -205,7 +220,7 @@ class ReviewPublisher:
                     pending_revs,
                     deadline=deadline,
                 )
-                applied = True
+                any_succeeded = True
                 if self._store is not None:
                     for rev in pending_revs:
                         rev_fp = sha256_text(
@@ -220,8 +235,12 @@ class ReviewPublisher:
                             head_sha=result.pr.head_sha,
                             status="escalation",
                         )
+            except GitHubAPIError as exc:
+                had_failure = True
+                errors.append(redact_secret_text(f"reviewers_failed:{exc.code or exc}"))
 
-        return applied
+        succeeded = attempted and any_succeeded and not had_failure
+        return attempted, succeeded, tuple(errors)
 
     async def publish(
         self,
@@ -356,7 +375,7 @@ class ReviewPublisher:
                 comment_ids.append(int(created["id"]))
             summary_action = "created"
 
-        escalation_applied = await self._apply_human_escalation(
+        esc_attempted, esc_succeeded, esc_errors = await self._apply_human_escalation(
             result=result,
             existing_escalation_fps=existing_escalation_fps,
             deadline=deadline,
@@ -370,5 +389,8 @@ class ReviewPublisher:
             summary_action=summary_action,
             comment_ids=tuple(comment_ids),
             summary_body=summary_body,
-            escalation_applied=escalation_applied,
+            escalation_applied=esc_succeeded,
+            escalation_attempted=esc_attempted,
+            escalation_succeeded=esc_succeeded,
+            escalation_errors=esc_errors,
         )

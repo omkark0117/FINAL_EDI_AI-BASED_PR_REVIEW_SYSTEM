@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -133,6 +133,30 @@ class GitHubSettings(BaseModel):
     escalation_label: str = Field(default="needs-human-review", min_length=1)
     codeowners_fallback: tuple[str, ...] = ()
     per_run_api_budget: int = Field(default=100, ge=5, le=2000)
+    webhook_secret: SecretStr | None = None
+    webhook_secret_env: str = Field(default="GITHUB_WEBHOOK_SECRET", min_length=1)
+
+    def resolve_webhook_secret(self) -> str | None:
+        """Return configured webhook secret from SecretStr or environment variable."""
+        if self.webhook_secret is not None:
+            val = self.webhook_secret.get_secret_value().strip()
+            return val or None
+        raw = os.environ.get(self.webhook_secret_env, "").strip()
+        return raw or None
+
+
+class ServerSettings(BaseModel):
+    """Local FastAPI webhook receiver and read-only dashboard server configuration."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    host: str = Field(default="127.0.0.1", min_length=1)
+    port: int = Field(default=8080, ge=1, le=65535)
+    max_webhook_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
+    webhook_dry_run: bool = False
+    skip_draft_prs: bool = True
+    review_queue_maxsize: int = Field(default=8, ge=1, le=100)
+    review_concurrency: int = Field(default=1, ge=1, le=4)
 
 
 class ShipSettings(BaseModel):
@@ -188,6 +212,7 @@ class Settings(BaseSettings):
     budget: BudgetSettings = Field(default_factory=BudgetSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     github: GitHubSettings = Field(default_factory=GitHubSettings)
+    server: ServerSettings = Field(default_factory=ServerSettings)
     ship: ShipSettings = Field(default_factory=ShipSettings)
     policy: PolicySettings = Field(default_factory=PolicySettings)
 

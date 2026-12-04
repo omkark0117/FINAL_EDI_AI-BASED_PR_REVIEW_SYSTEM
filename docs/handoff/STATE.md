@@ -37,49 +37,48 @@
 
 ## Deterministic Repo Snapshot
 <!-- AUTO-GENERATED:START -->
-- **Branch / HEAD:** `v2/dev` @ `1602287`
-- **ADRs Recorded:** 5
-- **Python Modules in `src/`:** 59
+- **Branch / HEAD:** `v2/dev` @ `1ec7f75`
+- **ADRs Recorded:** 6
+- **Python Modules in `src/`:** 60
 - **Recent Commits:**
 ```text
+1ec7f75 feat(phase3): implement deterministic static PR review pipeline
 1602287 fix(phase2.1): harden sqlite concurrency and resource cleanup
 f80db64 feat(phase2): implement deadline, resource manager, scheduler, obs, and sqlite cache
 aa46fd1 feat(phase1): establish architecture, contracts, benchmark v0, and push gate
 68c62e8 Update README.md
-1b6c4c9 Initial commit
 ```
 - **Working Tree (`git status -sb`):**
 ```text
 ## v2/dev...origin/v2/dev
+ M docs/architecture.md
+ M docs/handoff/DECISIONS.md
  M docs/handoff/NEXT.md
  M docs/handoff/STATE.md
- M scripts/ship.py
+ M reflexiguard.toml.example
  M src/reflexiguard/adapters/cli.py
- M src/reflexiguard/analysis/incremental.py
- M src/reflexiguard/analysis/parsing.py
- M src/reflexiguard/analysis/scanners/__init__.py
- M src/reflexiguard/analysis/scanners/bandit_scanner.py
- M src/reflexiguard/analysis/scanners/deps_scanner.py
- M src/reflexiguard/analysis/scanners/radon_scanner.py
- M src/reflexiguard/analysis/scanners/ruff_scanner.py
- M src/reflexiguard/analysis/scanners/secrets_scanner.py
- M src/reflexiguard/analysis/symbols.py
+ M src/reflexiguard/config/settings.py
  M src/reflexiguard/core/orchestrator.py
- M src/reflexiguard/core/pipeline.py
- M src/reflexiguard/github/auth.py
- M src/reflexiguard/github/client.py
- M src/reflexiguard/github/diff.py
- M src/reflexiguard/github/publisher.py
+ M src/reflexiguard/llm/__init__.py
+ M src/reflexiguard/llm/estimator.py
+ M src/reflexiguard/llm/ollama.py
+ M src/reflexiguard/llm/prompts/__init__.py
+ M src/reflexiguard/llm/provider.py
+ M src/reflexiguard/llm/structured.py
+ M src/reflexiguard/retrieval/__init__.py
+ M src/reflexiguard/retrieval/code_index.py
+ M src/reflexiguard/retrieval/docs.py
  M src/reflexiguard/validation/dedupe.py
  M src/reflexiguard/validation/findings.py
- M src/reflexiguard/validation/fingerprint.py
- M tests/test_scripts_phase1.py
-?? docs/phase3_static_pipeline.md
-?? tests/test_analysis.py
-?? tests/test_cli.py
-?? tests/test_github.py
-?? tests/test_orchestrator_a1.py
-?? tests/test_scanners.py
-?? tests/test_validation.py
+ M tests/test_cli.py
+?? benchmarks/model_bench.py
+?? docs/adr/ADR-006-local-llm-and-a2-a3-pipeline.md
+?? docs/phase4_llm_and_retrieval.md
+?? src/reflexiguard/core/llm_stage.py
+?? tests/test_model_bench_and_cli_p4.py
+?? tests/test_ollama.py
+?? tests/test_orchestrator_a2_a3.py
+?? tests/test_retrieval.py
+?? tests/test_structured_and_prompts.py
 ```
 <!-- AUTO-GENERATED:END -->

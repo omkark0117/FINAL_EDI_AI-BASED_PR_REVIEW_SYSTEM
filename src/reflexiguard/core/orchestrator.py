@@ -17,6 +17,7 @@ from reflexiguard.analysis.incremental import (
 )
 from reflexiguard.analysis.scanners import DeterministicScanner
 from reflexiguard.analysis.symbols import SymbolIndex
+from reflexiguard.cache.keys import normalize_newlines
 from reflexiguard.cache.store import SQLiteStore
 from reflexiguard.config.settings import Settings
 from reflexiguard.core.deadline import Deadline
@@ -26,10 +27,12 @@ from reflexiguard.core.errors import (
     ReflexiGuardError,
     ValidationFailureError,
 )
+from reflexiguard.core.llm_stage import run_llm_review_stage
 from reflexiguard.core.models import (
     Arm,
     ChangedFile,
     FileChangeStatus,
+    Finding,
     PRContext,
     ReviewResult,
     ReviewStatus,
@@ -40,11 +43,14 @@ from reflexiguard.core.pipeline import StaticAnalysisPipeline
 from reflexiguard.github.client import GitHubClient
 from reflexiguard.github.diff import parse_unified_diff, summarize_file_patch
 from reflexiguard.github.publisher import PublishSummary, ReviewPublisher
+from reflexiguard.llm.ollama import OllamaProvider
+from reflexiguard.llm.provider import LLMProvider
 from reflexiguard.obs.logging import StructuredLogger
 from reflexiguard.obs.metrics import MetricsCollector
 from reflexiguard.obs.report import write_perf_report
 from reflexiguard.resources.manager import ResourceManager
 from reflexiguard.resources.scheduler import PriorityTaskScheduler
+from reflexiguard.validation.dedupe import deduplicate_findings
 
 
 def _status_from_gh_file(raw_status: str) -> FileChangeStatus:
@@ -71,6 +77,7 @@ class ReviewOrchestrator:
         scheduler: PriorityTaskScheduler | None = None,
         symbol_index: SymbolIndex | None = None,
         scanners: Sequence[DeterministicScanner] | None = None,
+        llm_provider: LLMProvider | None = None,
         logger: StructuredLogger | None = None,
         log_dir: Path | None = None,
         report_dir: Path | None = None,
@@ -84,6 +91,7 @@ class ReviewOrchestrator:
         )
         self._symbol_index = symbol_index
         self._scanners = list(scanners) if scanners is not None else None
+        self._llm_provider = llm_provider
         self._logger = logger
         base_artifacts = self._settings.storage.db_path.parent
         self._log_dir = log_dir or (base_artifacts / "logs")
@@ -418,8 +426,58 @@ class ReviewOrchestrator:
         skipped.extend(output.skipped_tasks)
         partial_reasons.extend(output.partial_reasons)
 
-        metrics.increment("cache_hits", output.cache_hits)
-        metrics.increment("cache_misses", output.cache_misses)
+        combined_findings: list[Finding] = list(output.deduped_findings)
+        combined_inline: list[Finding] = list(output.inline_candidates)
+        dropped_total = output.validated.dropped_count
+        total_cache_hits = output.cache_hits
+        total_cache_misses = output.cache_misses
+
+        if arm in (Arm.A2_LIGHT, Arm.A3_DEEP):
+            changed_by_path: dict[str, ChangedFile] = {c.file.path: c.file for c in classifications}
+            file_lines_by_path: dict[str, list[str]] = {
+                path: normalize_newlines(raw.decode("utf-8", errors="replace")).split("\n")
+                for path, raw in file_bytes_by_path.items()
+            }
+            provider = self._llm_provider or OllamaProvider(
+                settings=self._settings.llm,
+                timeouts=self._settings.timeouts,
+                resources=self._resources,
+                scheduler=self._scheduler,
+                logger=logger,
+            )
+            owns_provider = self._llm_provider is None
+            try:
+                llm_out = await run_llm_review_stage(
+                    arm=arm,
+                    pr=pr_ctx,
+                    units_by_file=output.units_by_file,
+                    changed_files=changed_by_path,
+                    file_lines_by_path=file_lines_by_path,
+                    patches_by_path=patches_by_path,
+                    static_findings=output.deduped_findings,
+                    settings=self._settings,
+                    store=self._store,
+                    provider=provider,
+                    resources=self._resources,
+                    scheduler=self._scheduler,
+                    symbol_index=self._symbol_index,
+                    deadline=deadline,
+                )
+            finally:
+                if owns_provider:
+                    await provider.aclose()
+
+            stages.extend(llm_out.stage_results)
+            skipped.extend(llm_out.skipped_tasks)
+            partial_reasons.extend(llm_out.partial_reasons)
+            combined_findings = deduplicate_findings([*combined_findings, *llm_out.findings])
+            combined_inline = deduplicate_findings([*combined_inline, *llm_out.inline_candidates])
+            dropped_total += llm_out.dropped_findings
+            total_cache_hits += llm_out.cache_hits
+            total_cache_misses += llm_out.cache_misses
+
+        metrics.increment("cache_hits", total_cache_hits)
+        metrics.increment("cache_misses", total_cache_misses)
 
         overall_status = ReviewStatus.PARTIAL if partial_reasons else ReviewStatus.COMPLETE
         preliminary = ReviewResult(
@@ -428,9 +486,9 @@ class ReviewOrchestrator:
             status=overall_status,
             partial_reasons=tuple(partial_reasons),
             stages=tuple(stages),
-            findings=output.deduped_findings,
+            findings=tuple(combined_findings),
             skipped=tuple(skipped),
-            dropped_findings=output.validated.dropped_count,
+            dropped_findings=dropped_total,
             timings={"total_review_sec": max(0.0, time.monotonic() - started_mono)},
         )
 
@@ -438,7 +496,7 @@ class ReviewOrchestrator:
         publisher = ReviewPublisher(client=client, store=self._store, dry_run=dry_run)
         pub_summary = await publisher.publish(
             preliminary,
-            inline_candidates=output.inline_candidates,
+            inline_candidates=tuple(combined_inline),
             deadline=deadline,
         )
         self.last_publish_summary = pub_summary

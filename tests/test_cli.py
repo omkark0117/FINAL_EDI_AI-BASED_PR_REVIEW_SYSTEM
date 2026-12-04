@@ -123,7 +123,7 @@ def test_cli_github_auth_pr_and_review_dry_run(
 
         bad_arm = runner.invoke(
             app,
-            ["review", "octo", "repo", "3", "--arm", "A2", "--config", str(cfg)],
+            ["review", "octo", "repo", "3", "--arm", "A9", "--config", str(cfg)],
         )
         assert bad_arm.exit_code != 0
 

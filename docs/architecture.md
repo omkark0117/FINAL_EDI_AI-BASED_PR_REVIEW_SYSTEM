@@ -95,3 +95,11 @@ flowchart LR
    - Unloaded `qwen2.5-coder:3b` requires `>= 2.65 GiB` available RAM (`2.15 + 0.50` headroom); `qwen2.5-coder:7b` (`>4.8 GiB`) is gated behind `>= 5.30 GiB` free RAM and denied on the baseline laptop.
    - Scanner pool starts at `2` workers and drops to `1` while local Ollama is generating (`num_thread=8`) to prevent CPU thrashing.
    - Local Ollama pool has `1` execution slot and bounded queue (`4`) ordered by priority (`hard-rule/security > high-VOI > normal > background`), shortest estimated cost first, with aging.
+
+
+## 6. Phase 4 Local LLM & Retrieval Integration
+
+- **Local Provider (`llm/provider.py`, `llm/ollama.py`):** Abstract `LLMProvider` implemented by local-only `OllamaProvider` enforcing loopback URLs, no auto-pull, single resident model + `PriorityTaskScheduler` slot (`llm_slots=1`, `llm_queue_maxsize=4`), `ResourceManager` RAM admission checks, and streaming NDJSON timeout/cancellation aborts.
+- **Structured Output & Prompts (`llm/prompts/`, `llm/structured.py`):** Versioned prompts wrap PR code and repo docs in `<<<BEGIN_UNTRUSTED_*>>>` delimiters after secret redaction and delimiter escaping. Pydantic validation + bounded 1-shot JSON repair + `validate_and_ground_llm_findings` reject ungrounded paths/lines/evidence before deduplication (`SCANNER > MERGED > LLM`) and `SQLiteStore.put_llm_findings(..., validated=True)`.
+- **Lightweight Retrieval (`retrieval/code_index.py`, `retrieval/docs.py`):** Combines Tree-sitter `ChangedUnit`/`SymbolIndex` caller/callee lookup with SQLite FTS5/BM25 `repo_docs_fts` indexing under strict passage and token budgets.
+- **Arms `A2` & `A3` (`core/llm_stage.py`, `core/orchestrator.py`):** Integrated into the single `ReviewOrchestrator`; preserves deterministic `A1` findings cleanly with `ReviewStatus.PARTIAL` whenever local Ollama is unreachable, denied by memory limits, timed out, or malformed.

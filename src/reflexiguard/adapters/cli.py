@@ -6,6 +6,7 @@ import asyncio
 import json
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -19,6 +20,8 @@ from reflexiguard.core.models import Arm, ReviewResult, ReviewStatus, Severity
 from reflexiguard.core.orchestrator import ReviewOrchestrator
 from reflexiguard.github.auth import resolve_github_auth
 from reflexiguard.github.client import GitHubClient
+from reflexiguard.llm.ollama import OllamaProvider
+from reflexiguard.llm.provider import OllamaHealth
 
 app = typer.Typer(
     name="reflexiguard",
@@ -32,6 +35,10 @@ cache_app = typer.Typer(help="SQLite cache inspection.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
 app.add_typer(github_app, name="github")
 app.add_typer(cache_app, name="cache")
+ollama_app = typer.Typer(help="Local Ollama daemon health, models, and configuration.")
+benchmark_app = typer.Typer(help="Local LLM and replay benchmarking commands.")
+app.add_typer(ollama_app, name="ollama")
+app.add_typer(benchmark_app, name="benchmark")
 
 _ALLOWED_SELF_REVIEW_ROOTS = ("src/", "tests/", "scripts/", "benchmarks/")
 
@@ -45,15 +52,40 @@ def _load_effective_settings(config_path: Path | None) -> Settings:
     return Settings()
 
 
-def _parse_static_arm(raw_arm: str) -> Arm:
+def _parse_review_arm(raw_arm: str) -> Arm:
     upper = raw_arm.strip().upper()
-    if upper == "A0":
-        return Arm.A0_REUSE
-    if upper == "A1":
-        return Arm.A1_STATIC
+    mapping = {
+        "A0": Arm.A0_REUSE,
+        "A1": Arm.A1_STATIC,
+        "A2": Arm.A2_LIGHT,
+        "A3": Arm.A3_DEEP,
+    }
+    if upper in mapping:
+        return mapping[upper]
     raise typer.BadParameter(
-        f"Unsupported Phase 3 arm {raw_arm!r}; only static arms A0 and A1 are enabled."
+        f"Unsupported review depth/arm {raw_arm!r}; valid values are A0, A1, A2, A3."
     )
+
+
+def _resolve_pr_target(
+    owner: str | None,
+    repo: str | None,
+    pr_number: int | None,
+    repo_flag: str | None,
+    pr_flag: int | None,
+) -> tuple[str, str, int]:
+    resolved_owner = owner
+    resolved_repo = repo
+    if repo_flag is not None:
+        if "/" not in repo_flag or repo_flag.count("/") != 1:
+            raise typer.BadParameter(f"--repo must be in OWNER/REPO format, got {repo_flag!r}.")
+        resolved_owner, resolved_repo = repo_flag.split("/", 1)
+    resolved_pr = pr_flag if pr_flag is not None else pr_number
+    if not resolved_owner or not resolved_repo or resolved_pr is None or resolved_pr < 1:
+        raise typer.BadParameter(
+            "Provide `<owner> <repo> <pr_number>` or `--repo OWNER/REPO --pr N`."
+        )
+    return resolved_owner.strip(), resolved_repo.strip(), resolved_pr
 
 
 def _git_output(repo_root: Path, args: list[str]) -> tuple[int, str]:
@@ -249,10 +281,19 @@ def github_pr_inspect(
 
 @app.command("review")
 def review_pr(
-    owner: Annotated[str, typer.Argument(help="Repository owner.")],
-    repo: Annotated[str, typer.Argument(help="Repository name.")],
-    pr_number: Annotated[int, typer.Argument(min=1, help="Pull request number.")],
-    arm: Annotated[str, typer.Option("--arm", help="Static review arm (A0 or A1).")] = "A1",
+    owner: Annotated[str | None, typer.Argument(help="Repository owner.")] = None,
+    repo: Annotated[str | None, typer.Argument(help="Repository name.")] = None,
+    pr_number: Annotated[int | None, typer.Argument(help="Pull request number.")] = None,
+    repo_slug: Annotated[
+        str | None, typer.Option("--repo", help="Repository slug in OWNER/REPO format.")
+    ] = None,
+    pr_opt: Annotated[int | None, typer.Option("--pr", min=1, help="Pull request number.")] = None,
+    depth: Annotated[
+        str | None, typer.Option("--depth", help="Review depth (A0, A1, A2, or A3).")
+    ] = None,
+    arm: Annotated[
+        str | None, typer.Option("--arm", help="Alias for --depth (A0, A1, A2, or A3).")
+    ] = None,
     publish: Annotated[
         bool,
         typer.Option(
@@ -273,9 +314,17 @@ def review_pr(
     ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
-    """Run deterministic A0/A1 review on a GitHub Pull Request (dry-run by default)."""
-    parsed_arm = _parse_static_arm(arm)
+    """Run deterministic A0/A1 or local-LLM A2/A3 review on a GitHub Pull Request."""
+    resolved_owner, resolved_repo, resolved_pr = _resolve_pr_target(
+        owner,
+        repo,
+        pr_number,
+        repo_slug,
+        pr_opt,
+    )
     settings = _load_effective_settings(config)
+    raw_depth = depth or arm or settings.llm.default_review_depth
+    parsed_arm = _parse_review_arm(raw_depth)
     dry_run = not publish
 
     try:
@@ -295,9 +344,9 @@ def review_pr(
             ) as client:
                 return await orch.review_pull_request(
                     client=client,
-                    owner=owner,
-                    repo=repo,
-                    pr_number=pr_number,
+                    owner=resolved_owner,
+                    repo=resolved_repo,
+                    pr_number=resolved_pr,
                     arm=parsed_arm,
                     dry_run=dry_run,
                 )
@@ -313,7 +362,7 @@ def review_pr(
         typer.echo(json.dumps(payload, indent=2))
     else:
         typer.echo(
-            f"[{result.status.value}] {owner}/{repo}#{pr_number} "
+            f"[{result.status.value}] {resolved_owner}/{resolved_repo}#{resolved_pr} "
             f"findings={len(result.findings)} dropped={result.dropped_findings} dry_run={dry_run}"
         )
         for finding in result.findings:
@@ -390,7 +439,14 @@ def self_review(
         typer.Option("--repo-root", help="Repository root path."),
     ] = Path("."),
     base: Annotated[str, typer.Option("--base", help="Git ref to diff against.")] = "HEAD",
-    arm: Annotated[str, typer.Option("--arm", help="Static review arm (A0 or A1).")] = "A1",
+    depth: Annotated[
+        str | None,
+        typer.Option("--depth", help="Review depth (A0, A1, A2, or A3)."),
+    ] = None,
+    arm: Annotated[
+        str,
+        typer.Option("--arm", help="Review arm alias (A0, A1, A2, or A3)."),
+    ] = "A1",
     fail_on_high: Annotated[
         bool,
         typer.Option(
@@ -404,8 +460,8 @@ def self_review(
     ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON summary.")] = False,
 ) -> None:
-    """Run local dry-run A1 static self-review over pending repository changes."""
-    parsed_arm = _parse_static_arm(arm)
+    """Run local dry-run review over pending repository changes."""
+    parsed_arm = _parse_review_arm(depth or arm)
     settings = _load_effective_settings(config)
     diff_text = _collect_local_diff(repo_root, base, settings.budget.max_bytes_per_file)
 
@@ -437,6 +493,217 @@ def self_review(
         raise typer.Exit(code=1)
     if fail_on_high and high_or_crit:
         raise typer.Exit(code=1)
+
+
+@ollama_app.command("health")
+def ollama_health(
+    model: Annotated[
+        str | None, typer.Option("--model", help="Override target Ollama model.")
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON health status.")] = False,
+) -> None:
+    """Check local Ollama daemon reachability, model installation, and residency."""
+    settings = _load_effective_settings(config)
+    target = model or settings.llm.model
+
+    async def _run() -> OllamaHealth:
+        provider = OllamaProvider(settings=settings.llm, timeouts=settings.timeouts)
+        try:
+            return await provider.health_check(model=target)
+        finally:
+            await provider.aclose()
+
+    try:
+        health = asyncio.run(_run())
+    except ReflexiGuardError as exc:
+        typer.echo(f"Ollama config error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    payload: dict[str, Any] = {
+        "reachable": health.reachable,
+        "base_url": health.base_url,
+        "configured_model": health.configured_model,
+        "model_installed": health.model_installed,
+        "installed_models": list(health.installed_models),
+        "resident_models": list(health.resident_models),
+        "gpu_active": health.gpu_active,
+        "error": health.error,
+    }
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(
+            f"Ollama ({health.base_url}): reachable={health.reachable} "
+            f"model={health.configured_model} installed={health.model_installed} "
+            f"resident={list(health.resident_models)} gpu_active={health.gpu_active}"
+        )
+        if health.error:
+            typer.echo(f"  detail: {health.error}")
+
+    if not health.reachable or not health.model_installed:
+        raise typer.Exit(code=1)
+
+
+@ollama_app.command("models")
+def ollama_models(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON model list.")] = False,
+) -> None:
+    """List locally installed Ollama models without pulling remote weights."""
+    settings = _load_effective_settings(config)
+
+    async def _run() -> list[dict[str, Any]]:
+        provider = OllamaProvider(settings=settings.llm, timeouts=settings.timeouts)
+        try:
+            models = await provider.list_models()
+            return [
+                {
+                    "name": m.name,
+                    "size_bytes": m.size_bytes,
+                    "digest": m.digest,
+                    "parameter_size": m.parameter_size,
+                    "quantization_level": m.quantization_level,
+                    "family": m.family,
+                }
+                for m in models
+            ]
+        finally:
+            await provider.aclose()
+
+    try:
+        rows = asyncio.run(_run())
+    except ReflexiGuardError as exc:
+        typer.echo(f"Ollama error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps({"models": rows}, indent=2))
+    else:
+        for row in rows:
+            size_gib = row["size_bytes"] / (1024**3)
+            typer.echo(
+                f"  - {row['name']} ({size_gib:.2f} GiB, "
+                f"params={row['parameter_size'] or '?'}, quant={row['quantization_level'] or '?'})"
+            )
+
+
+@ollama_app.command("config")
+def ollama_config(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON config.")] = False,
+) -> None:
+    """Display effective local Ollama settings without exposing secrets."""
+    settings = _load_effective_settings(config)
+    payload: dict[str, Any] = {
+        "provider": settings.llm.provider,
+        "base_url": settings.llm.base_url,
+        "model": settings.llm.model,
+        "deep_model": settings.llm.deep_model,
+        "default_review_depth": settings.llm.default_review_depth,
+        "one_resident_model_only": settings.llm.one_resident_model_only,
+        "allow_model_swap": settings.llm.allow_model_swap,
+        "num_ctx": settings.llm.num_ctx,
+        "num_predict": settings.llm.num_predict,
+        "a3_num_predict": settings.llm.a3_num_predict,
+        "num_thread": settings.llm.num_thread,
+        "temperature": settings.llm.temperature,
+        "seed": settings.llm.seed,
+        "keep_alive": settings.llm.keep_alive,
+        "llm_slots": settings.resources.llm_slots,
+        "llm_queue_maxsize": settings.resources.llm_queue_maxsize,
+    }
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        for key, val in payload.items():
+            typer.echo(f"{key}: {val}")
+
+
+@benchmark_app.command("models")
+def benchmark_models(
+    split: Annotated[
+        str, typer.Option("--split", help="Benchmark split (dev or val; never sealed_test).")
+    ] = "dev",
+    arm: Annotated[str, typer.Option("--arm", help="Benchmark arm (A2, A3, or both).")] = "both",
+    max_cases: Annotated[
+        int, typer.Option("--max-cases", min=1, max=15, help="Max cases per arm.")
+    ] = 3,
+    model: Annotated[
+        str | None, typer.Option("--model", help="Override target Ollama model.")
+    ] = None,
+    cold_load: Annotated[
+        bool,
+        typer.Option("--cold/--no-cold", help="Unload model first to measure cold load."),
+    ] = True,
+    per_run_cap_sec: Annotated[
+        float,
+        typer.Option("--per-run-cap-sec", min=5.0, help="Per-invocation deadline in seconds."),
+    ] = 120.0,
+    json_out: Annotated[
+        Path | None,
+        typer.Option("--json-out", help="Optional path to save JSON benchmark metrics."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Run local LLM benchmark harness on non-sealed dev/val dataset cases."""
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "benchmarks").is_dir() and str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from benchmarks.model_bench import (
+        format_model_bench_markdown,
+        run_model_benchmark,
+    )
+
+    if split not in ("dev", "val"):
+        raise typer.BadParameter("Only 'dev' or 'val' splits may be benchmarked.")
+    upper_arm = arm.strip().upper()
+    if upper_arm not in ("A2", "A3", "BOTH"):
+        raise typer.BadParameter("--arm must be A2, A3, or both.")
+    selected_arms: tuple[Any, ...] = ("A2", "A3") if upper_arm == "BOTH" else (upper_arm,)
+
+    settings = _load_effective_settings(config)
+
+    async def _run() -> Any:
+        with SQLiteStore(settings.storage.db_path) as store:
+            return await run_model_benchmark(
+                settings=settings,
+                store=store,
+                split=split,  # type: ignore[arg-type]
+                arms=selected_arms,
+                max_cases=max_cases,
+                model=model,
+                measure_cold_load=cold_load,
+                per_run_cap_sec=per_run_cap_sec,
+            )
+
+    try:
+        report = asyncio.run(_run())
+    except (ReflexiGuardError, RuntimeError, ValueError) as exc:
+        typer.echo(f"Benchmark error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+
+    if json_output:
+        typer.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        typer.echo(format_model_bench_markdown(report))
 
 
 def main() -> None:

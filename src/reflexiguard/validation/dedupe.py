@@ -21,16 +21,16 @@ _SOURCE_PRIORITY: dict[FindingSource, int] = {
 }
 
 
-def _semantic_bucket(finding: Finding) -> str:
-    if finding.cwe:
-        return finding.cwe.strip().upper()
-    return finding.category.strip().lower()
+def _semantic_match(a: Finding, b: Finding) -> bool:
+    if a.cwe and b.cwe:
+        return a.cwe.strip().upper() == b.cwe.strip().upper()
+    return a.category.strip().lower() == b.category.strip().lower()
 
 
 def _near_span(a: Finding, b: Finding, tolerance: int) -> bool:
     if a.file != b.file:
         return False
-    if _semantic_bucket(a) != _semantic_bucket(b):
+    if not _semantic_match(a, b):
         return False
     a_lo = a.line_start - tolerance
     a_hi = a.line_end + tolerance

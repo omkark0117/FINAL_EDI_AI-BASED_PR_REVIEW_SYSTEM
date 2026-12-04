@@ -25,6 +25,14 @@ def contains_raw_secret_like(text: str) -> bool:
     return any(pattern.search(text) for pattern in _RAW_SECRET_PATTERNS)
 
 
+def redact_secret_text(text: str, *, replacement: str = "[REDACTED]") -> str:
+    """Replace raw credential token patterns inside `text`."""
+    cleaned = text
+    for pattern in _RAW_SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
+
+
 def redact_finding_secrets(finding: Finding) -> Finding:
     """Ensure raw credentials are never emitted in evidence, message, or suggested_fix."""
     updates: dict[str, str] = {}
@@ -33,15 +41,9 @@ def redact_finding_secrets(finding: Finding) -> Finding:
     ) and not finding.evidence.startswith("[REDACTED"):
         updates["evidence"] = "[REDACTED SECRET]"
     if contains_raw_secret_like(finding.message):
-        cleaned_msg = finding.message
-        for pattern in _RAW_SECRET_PATTERNS:
-            cleaned_msg = pattern.sub("[REDACTED]", cleaned_msg)
-        updates["message"] = cleaned_msg
+        updates["message"] = redact_secret_text(finding.message)
     if contains_raw_secret_like(finding.suggested_fix):
-        cleaned_fix = finding.suggested_fix
-        for pattern in _RAW_SECRET_PATTERNS:
-            cleaned_fix = pattern.sub("[REDACTED]", cleaned_fix)
-        updates["suggested_fix"] = cleaned_fix
+        updates["suggested_fix"] = redact_secret_text(finding.suggested_fix)
     return finding.model_copy(update=updates) if updates else finding
 
 

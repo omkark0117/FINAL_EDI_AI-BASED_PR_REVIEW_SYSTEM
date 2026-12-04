@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import (
@@ -67,8 +67,12 @@ class LLMSettings(BaseModel):
     base_url: str = Field(default="http://localhost:11434", min_length=1)
     model: str = Field(default="qwen2.5-coder:3b", min_length=1, max_length=128)
     deep_model: str | None = Field(default=None, max_length=128)
+    default_review_depth: Literal["A0", "A1", "A2", "A3"] = "A1"
+    one_resident_model_only: bool = True
+    allow_model_swap: bool = False
     num_ctx: int = Field(default=4096, ge=1024, le=32768)
     num_predict: int = Field(default=300, ge=32, le=2048)
+    a3_num_predict: int = Field(default=500, ge=64, le=2048)
     num_thread: int = Field(default=8, ge=1, le=32)
     temperature: float = Field(default=0.0, ge=0.0, le=1.0)
     seed: int = Field(default=42, ge=0)
@@ -80,11 +84,14 @@ class LLMSettings(BaseModel):
     gen_rate_tps_fallback: float = Field(default=7.5, gt=0.1)
     load_p95_sec_fallback: float = Field(default=7.6, ge=0.0)
     expected_model_ram_gib: float = Field(default=2.15, gt=0.1)
+    deep_model_ram_gib: float = Field(default=4.80, gt=0.1)
 
     @model_validator(mode="after")
     def _validate_ctx(self) -> LLMSettings:
-        if self.num_predict >= self.num_ctx:
-            raise ValueError("num_predict must be strictly smaller than num_ctx.")
+        if self.num_predict >= self.num_ctx or self.a3_num_predict >= self.num_ctx:
+            raise ValueError(
+                "num_predict and a3_num_predict must be strictly smaller than num_ctx."
+            )
         return self
 
 

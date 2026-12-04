@@ -119,3 +119,9 @@ flowchart LR
 - **GitHub Webhook Receiver (`adapters/webhook.py`):** Enforces `max_webhook_bytes`, constant-time HMAC-SHA256 verification (`X-Hub-Signature-256`), `X-GitHub-Delivery` atomic deduplication + crash recovery (`webhook_deliveries`), bounded async worker queue (`HTTP 202` response / `503` on saturation or critical RAM denial), draft/closed filtering, and stale head SHA cancellation (`stale_sha_checker`).
 - **Human Escalation Accounting (`github/publisher.py`, `core/orchestrator.py`):** Preserves underlying findings on GitHub API failures while tracking `escalation_attempted`, `escalation_succeeded`, and secret-redacted `escalation_errors`.
 - **Read-Only Monitor (`adapters/dashboard.py`):** Serves `GET`-only semantic HTML views (`/dashboard`, `/dashboard/reviews/{run_id}`, `/dashboard/policy`, `/dashboard/health`) with `html.escape` XSS protection and graceful DB outage handling (`docs/phase6_webhook_and_dashboard.md`).
+
+
+## 9. Phase 7 Final Hardening, Evaluation & Release Readiness
+
+- **Policy Evaluation Extensions (`benchmarks/policy_eval.py`):** Added compute/PR (`compute_sec_per_pr`), per-severity detection breakdown (`CRITICAL`/`HIGH`/`MEDIUM`/`LOW`/`INFO`), estimated model RAM-seconds (`resource_consumption`), and deterministic case-cluster bootstrap 95% confidence intervals (`bootstrap_ci_95`) strictly on permitted `dev`/`val` splits (`sealed_test` untouched and blocked).
+- **Security & Failure Regression Suite (`tests/test_phase7_reliability_security.py`):** Exercises prompt-injection delimiter neutralization, Windows/UNC/path-traversal rejection, deleted/binary/oversized PR file skipping, corrupted/truncated LLM JSON recovery with A1 preservation, `deep_model` RAM-denial fallback, recursive scanner process-tree cleanup, and Objective D CLI isolation (`docs/phase7_final_evaluation.md`, `README.md`, `VIVA.md`).

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import math
+import random
 import statistics
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from benchmarks.replay import BenchmarkCase, SealedTestAccessError, load_split
@@ -96,6 +97,10 @@ class StrategyEvaluation:
     escalation_rate: float
     cost_per_detected_defect: float | None
     calibration: CalibrationReport
+    compute_sec_per_pr: float = 0.0
+    per_severity_detection: dict[str, dict[str, float | int | None]] = field(default_factory=dict)
+    resource_consumption: dict[str, float | int] = field(default_factory=dict)
+    bootstrap_ci_95: dict[str, list[float]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -444,6 +449,106 @@ def _select_arm_for_strategy(
     return decision.record.chosen_arm, decision.record, denied
 
 
+_SEVERITY_ORDER: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
+
+
+def _score_unit_outcomes(
+    *,
+    chosen: Arm,
+    item: ReplayGroundTruthUnit,
+    rank_map: dict[Arm, int],
+    sev_totals: Counter[str],
+    sev_detected: Counter[str],
+) -> tuple[float, float, int, int, int]:
+    """Score one benchmark unit and accumulate per-severity detection counts."""
+    chosen_rank = rank_map[chosen]
+    unit_det_sev = 0.0
+    unit_tp = 0
+    unit_fp = 0
+    unit_tn = 0
+
+    if item.defects:
+        for defect in item.defects:
+            sev = _severity_from_raw(str(defect.get("severity", "medium")))
+            sev_key = sev.value.lower()
+            sev_totals[sev_key] += 1
+            req = _min_arm_for_defect(defect, item.static_findings, item.head_lines)
+            if chosen_rank >= rank_map[req]:
+                unit_tp += 1
+                unit_det_sev += SEVERITY_WEIGHTS[sev]
+                sev_detected[sev_key] += 1
+    elif chosen == Arm.A3_DEEP and item.category == "clean":
+        # Conservative FP model when unnecessary deep LLM runs on known-clean code.
+        unit_fp = 1
+    else:
+        unit_tn = 1
+
+    return item.severity_weight_total, unit_det_sev, unit_tp, unit_fp, unit_tn
+
+
+def _build_per_severity_summary(
+    sev_totals: Counter[str],
+    sev_detected: Counter[str],
+) -> dict[str, dict[str, float | int | None]]:
+    """Build ordered per-severity detection metrics (None when category count is 0)."""
+    out: dict[str, dict[str, float | int | None]] = {}
+    for sev_key in _SEVERITY_ORDER:
+        total = int(sev_totals.get(sev_key, 0))
+        detected = int(sev_detected.get(sev_key, 0))
+        recall: float | None = round(detected / total, 4) if total > 0 else None
+        out[sev_key] = {"detected": detected, "total": total, "recall": recall}
+    return out
+
+
+def _compute_case_bootstrap_ci(
+    case_agg: dict[str, list[float]],
+    *,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> dict[str, list[float]]:
+    """Deterministic case-cluster bootstrap 95% CIs reflecting PR-level variance."""
+    clusters = [case_agg[cid] for cid in sorted(case_agg)]
+    if not clusters:
+        return {
+            "severity_weighted_recall": [1.0, 1.0],
+            "precision": [1.0, 1.0],
+            "compute_sec_per_pr": [0.0, 0.0],
+        }
+    n_cases = len(clusters)
+    rng = random.Random(seed)
+    recalls: list[float] = []
+    precisions: list[float] = []
+    comp_per_pr: list[float] = []
+    for _ in range(n_boot):
+        tot_sev = 0.0
+        det_sev = 0.0
+        tp_sum = 0.0
+        fp_sum = 0.0
+        comp_sum = 0.0
+        for _ in range(n_cases):
+            c = clusters[rng.randrange(n_cases)]
+            tot_sev += c[0]
+            det_sev += c[1]
+            tp_sum += c[2]
+            fp_sum += c[3]
+            comp_sum += c[4]
+        recalls.append((det_sev / tot_sev) if tot_sev > 0 else 1.0)
+        precisions.append((tp_sum / (tp_sum + fp_sum)) if (tp_sum + fp_sum) > 0 else 1.0)
+        comp_per_pr.append(comp_sum / n_cases)
+
+    def _bounds(vals: list[float]) -> list[float]:
+        s = sorted(vals)
+        lo_idx = max(0, int(0.025 * len(s)))
+        hi_idx = min(len(s) - 1, int(0.975 * len(s)))
+        return [round(s[lo_idx], 4), round(s[hi_idx], 4)]
+
+    return {
+        "severity_weighted_recall": _bounds(recalls),
+        "precision": _bounds(precisions),
+        "compute_sec_per_pr": _bounds(comp_per_pr),
+    }
+
+
 def evaluate_strategy_replay(
     *,
     strategy: StrategyName,
@@ -457,6 +562,9 @@ def evaluate_strategy_replay(
 ) -> tuple[StrategyEvaluation, list[DecisionRecord]]:
     """Deterministically replay a policy strategy over benchmark units."""
     arm_counts: Counter[str] = Counter()
+    sev_totals: Counter[str] = Counter()
+    sev_detected: Counter[str] = Counter()
+    case_agg: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0.0])
     latencies: list[float] = []
     decisions_out: list[DecisionRecord] = []
 
@@ -468,6 +576,8 @@ def evaluate_strategy_replay(
     timeouts = 0
     denials = 0
     escalations = 0
+    llm_compute_sec = 0.0
+    llm_ram_gib_sec = 0.0
     probs: list[float] = []
     labels: list[int] = []
 
@@ -511,29 +621,41 @@ def evaluate_strategy_replay(
             escalations += 1
 
         cost_sec = estimate_arm_cost_sec(chosen, feats.values, settings=settings)
-        if cost_sec > deadline_remaining_sec and chosen in (Arm.A2_LIGHT, Arm.A3_DEEP):
-            timeouts += 1
+        if chosen in (Arm.A2_LIGHT, Arm.A3_DEEP):
+            llm_compute_sec += cost_sec
+            arm_ram_gib = (
+                settings.llm.deep_model_ram_gib
+                if (chosen == Arm.A3_DEEP and settings.llm.deep_model)
+                else settings.llm.expected_model_ram_gib
+            )
+            llm_ram_gib_sec += cost_sec * arm_ram_gib
+            if cost_sec > deadline_remaining_sec:
+                timeouts += 1
         latencies.append(cost_sec)
 
-        total_sev_possible += item.severity_weight_total
-        chosen_rank = rank_map[chosen]
-        if item.defects:
-            for d in item.defects:
-                req = _min_arm_for_defect(d, item.static_findings, item.head_lines)
-                if chosen_rank >= rank_map[req]:
-                    tp += 1
-                    detected_sev_weight += SEVERITY_WEIGHTS[
-                        _severity_from_raw(str(d.get("severity", "medium")))
-                    ]
-        else:
-            # Controlled conservative FP model only when unnecessary deep LLM runs on clean code
-            if chosen == Arm.A3_DEEP and item.category == "clean":
-                fp += 1
-            else:
-                tn += 1
+        u_tot_sev, u_det_sev, u_tp, u_fp, u_tn = _score_unit_outcomes(
+            chosen=chosen,
+            item=item,
+            rank_map=rank_map,
+            sev_totals=sev_totals,
+            sev_detected=sev_detected,
+        )
+        total_sev_possible += u_tot_sev
+        detected_sev_weight += u_det_sev
+        tp += u_tp
+        fp += u_fp
+        tn += u_tn
+
+        bucket = case_agg[item.case_id]
+        bucket[0] += u_tot_sev
+        bucket[1] += u_det_sev
+        bucket[2] += float(u_tp)
+        bucket[3] += float(u_fp)
+        bucket[4] += cost_sec
 
     sorted_lat = sorted(latencies)
     n_units = max(1, len(replay_units))
+    distinct_cases = len({u.case_id for u in replay_units})
     total_compute = round(sum(latencies), 4)
     sev_recall = (
         round(detected_sev_weight / total_sev_possible, 4) if total_sev_possible > 0 else 1.0
@@ -543,7 +665,20 @@ def evaluate_strategy_replay(
     cost_per_defect = round(total_compute / tp, 4) if tp > 0 else None
     cal = evaluate_calibration(probs, labels)
 
-    distinct_cases = len({u.case_id for u in replay_units})
+    a2_inv = int(arm_counts.get(Arm.A2_LIGHT.value, 0))
+    a3_inv = int(arm_counts.get(Arm.A3_DEEP.value, 0))
+    llm_inv = a2_inv + a3_inv
+    res_consumption: dict[str, float | int] = {
+        "llm_invocations": llm_inv,
+        "a2_invocations": a2_inv,
+        "a3_invocations": a3_inv,
+        "llm_share": round(llm_inv / n_units, 4),
+        "llm_compute_sec": round(llm_compute_sec, 4),
+        "assumed_model_ram_gib": round(settings.llm.expected_model_ram_gib, 3),
+        "est_model_ram_gib_sec": round(llm_ram_gib_sec, 4),
+        "available_ram_gib": round(available_ram_gib, 3),
+    }
+
     eval_obj = StrategyEvaluation(
         strategy=strategy,
         oracle_upper_bound=(strategy == "oracle"),
@@ -562,6 +697,10 @@ def evaluate_strategy_replay(
         escalation_rate=round(escalations / n_units, 4),
         cost_per_detected_defect=cost_per_defect,
         calibration=cal,
+        compute_sec_per_pr=round(total_compute / max(1, distinct_cases), 4),
+        per_severity_detection=_build_per_severity_summary(sev_totals, sev_detected),
+        resource_consumption=res_consumption,
+        bootstrap_ci_95=_compute_case_bootstrap_ci(case_agg),
     )
     return eval_obj, decisions_out
 
@@ -671,8 +810,8 @@ def format_policy_comparison_markdown(report: PolicyComparisonReport) -> str:
         f"- **Note:** {report.sample_size_note}",
         "",
         (
-            "| Strategy | Oracle | Sev Recall | Precision | FPR | "
-            "Compute(s) | P50(s) | P95(s) | Cost/Defect | Arms |"
+            "| Strategy | Oracle | Sev Recall (95% CI) | Precision | FPR | "
+            "Compute(s) | Compute/PR(s) | P50/P95(s) | Cost/Defect | Arms |"
         ),
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
@@ -680,11 +819,14 @@ def format_policy_comparison_markdown(report: PolicyComparisonReport) -> str:
         cpd = (
             f"{s.cost_per_detected_defect:.2f}" if s.cost_per_detected_defect is not None else "n/a"
         )
+        ci = s.bootstrap_ci_95.get("severity_weighted_recall")
+        ci_str = f"[{ci[0]:.3f}, {ci[1]:.3f}]" if ci and len(ci) == 2 else "n/a"
         arms_str = ", ".join(f"{k}:{v}" for k, v in s.arm_distribution.items())
         lines.append(
-            f"| {s.strategy} | {s.oracle_upper_bound} | {s.severity_weighted_recall:.3f} | "
-            f"{s.precision:.3f} | {s.false_positive_rate:.3f} | {s.total_compute_sec:.1f} | "
-            f"{s.latency_p50_sec:.2f} | {s.latency_p95_sec:.2f} | {cpd} | {arms_str} |"
+            f"| {s.strategy} | {s.oracle_upper_bound} | {s.severity_weighted_recall:.3f} "
+            f"{ci_str} | {s.precision:.3f} | {s.false_positive_rate:.3f} | "
+            f"{s.total_compute_sec:.1f} | {s.compute_sec_per_pr:.2f} | "
+            f"{s.latency_p50_sec:.2f}/{s.latency_p95_sec:.2f} | {cpd} | {arms_str} |"
         )
     return "\n".join(lines) + "\n"
 

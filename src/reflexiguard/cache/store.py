@@ -327,6 +327,49 @@ class SQLiteStore:
             )
         )
 
+    def list_decisions(
+        self, *, run_id: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Return persisted decision records ordered newest first."""
+        if run_id is not None:
+            rows = self._run_read(
+                lambda c: c.execute(
+                    "SELECT run_id, unit_id, decision_json, created_at "
+                    "FROM decisions WHERE run_id=? ORDER BY id DESC LIMIT ?",
+                    (run_id, limit),
+                ).fetchall()
+            )
+        else:
+            rows = self._run_read(
+                lambda c: c.execute(
+                    "SELECT run_id, unit_id, decision_json, created_at "
+                    "FROM decisions ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            )
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            parsed: Any = json.loads(str(row["decision_json"]))
+            results.append(
+                {
+                    "run_id": str(row["run_id"]),
+                    "unit_id": str(row["unit_id"]),
+                    "created_at": float(row["created_at"]),
+                    "decision": parsed if isinstance(parsed, dict) else {},
+                }
+            )
+        return results
+
+    def count_outcomes_for_repo(self, *, repo: str) -> int:
+        """Count recorded historical finding outcomes for `repo`."""
+        row = self._run_read(
+            lambda c: c.execute(
+                "SELECT COUNT(*) AS cnt FROM outcomes WHERE repo=?",
+                (repo,),
+            ).fetchone()
+        )
+        return int(row["cnt"]) if row is not None else 0
+
     def record_outcome(
         self, *, finding_fingerprint: str, repo: str, action: str, source: str
     ) -> None:

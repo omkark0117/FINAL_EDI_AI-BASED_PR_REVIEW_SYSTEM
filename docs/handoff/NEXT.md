@@ -5,18 +5,22 @@
 - **Phase 1:** Core architecture, strict Pydantic contracts, TOML/env config, benchmark v0 dataset + manifest verification (`ADR-003`, `ADR-004`, `ADR-005`).
 - **Phase 2 & 2.1:** Shared monotonic `Deadline`, `ResourceManager`, `PriorityTaskScheduler` (single LLM slot, bounded queue), structured telemetry (`obs/`), and hardened SQLite WAL/FTS5 store.
 - **Phase 3:** GitHub API client/diff/idempotent publisher (dry-run default), incremental file security & `SafeWorkdir`, Tree-sitter AST unit parsing & `SymbolIndex`, Ruff/Bandit/detect-secrets/Radon/non-executing `pip-audit` scanners, validation/fingerprinting/deduplication, deterministic `A0`/`A1` orchestration, and Typer CLI.
-- **Phase 4:** Local-only `OllamaProvider` (`localhost`/`127.0.0.1`/`::1` only), `LLMTimeEstimator`, versioned sandboxed prompts with secret stripping, strict JSON parser + 1-shot repair + grounding validation, `CodeContextRetriever` & SQLite FTS5 `RepoDocsRetriever`, `A2`/`A3` execution stage (including comment-only test suggestions) integrated into the single `ReviewOrchestrator`, `benchmarks/model_bench.py`, and CLI (`ollama`, `benchmark models`, `--depth A0|A1|A2|A3`) (`ADR-006`, `docs/phase4_llm_and_retrieval.md`).
+- **Phase 4:** Local-only `OllamaProvider` (`localhost`/`127.0.0.1`/`::1` only), `LLMTimeEstimator`, versioned sandboxed prompts with secret stripping, strict JSON parser + 1-shot repair + grounding validation, `CodeContextRetriever` & SQLite FTS5 `RepoDocsRetriever`, `A2`/`A3` execution stage (including comment-only test suggestions) integrated into the single `ReviewOrchestrator`, `benchmarks/model_bench.py`, and CLI (`ollama`, `benchmark models`, `--depth A0|A1|A2|A3`) (`ADR-006`, `docs/phase4_llm_and_retrieval.md`). Committed & pushed to `origin/v2/dev` @ `60006f7`.
+- **Phase 5:** Cost-aware VOI escalation policy (`policy/{features,hardrules,estimators,voi,learn,params.json}`), zero `numpy`/`scikit-learn` runtime inference, `<200` cold-start guardrails, `core/policy_stage.py`, `ReviewOrchestrator` & `ReviewPublisher` `A4_ESCALATE` human escalation integration, `benchmarks/policy_eval.py` offline replay/ablations on `dev`/`val`, and CLI `policy` subcommands + `--depth auto` (`ADR-007`, `docs/phase5_policy_and_eval.md`).
 
 ## Current Status & Boundaries
-- Active branch: `v2/dev` (Phase 4 changes verified locally; commit/push awaits explicit user approval).
+- Active branch: `v2/dev` (Phase 5 changes verified locally; uncommitted/unpushed pending user review & explicit commit/push approval).
 - Do **not** merge into `main`. Do **not** modify `C:\Users\DELL\ReflexiCode-Guard` (external V1 reference).
-- `benchmarks/dataset` `sealed_test` split remains untouched and isolated from tuning/model benchmarking.
+- `benchmarks/dataset` `sealed_test` split remains untouched and isolated until Phase 7 final evaluation.
 
 ## Next Authorized Work
-- **Phase 5 (Not Yet Started — Await Explicit User Approval):**
-  - Implement `policy/` (`hardrules.py`, `features.py`, `estimators.py`, `voi.py`, `learn.py`) for deterministic hard-rule overrides + cost-aware VOI (`A0..A4`) escalation policy using `dev`/`val` data only.
-  - Integrate policy routing (`Arm.A4_ESCALATE` + VOI decisions) cleanly into `ReviewOrchestrator` while preserving `DecisionRecord` observability.
+- **Commit / Push Phase 5 (Only After User Approval):**
+  - Run `.\.venv\Scripts\python.exe scripts\ship.py --phase 5 --message "feat(phase5): implement learned cost-aware VOI escalation policy"` with explicit approval.
+- **Phase 6 (Not Yet Started — Await Explicit User Approval):**
+  - Local GitHub webhook receiver + read-only FastAPI status/decisions dashboard (`V1.1` scope per D7/D10), HTTP 202 acknowledgement within 2s, queued behind `PriorityTaskScheduler`.
+- **Phase 7 (Not Yet Started — Await Explicit User Approval):**
+  - Final held-out `sealed_test` evaluation & paper/project empirical summary.
 
 ## Standing Verification Checklist
-- Run `.\.venv\Scripts\python.exe scripts\ship.py --phase 4` (or latest phase) before requesting commit approval.
+- Run `.\.venv\Scripts\python.exe scripts\ship.py --phase 5 --message "feat(phase5): ..."` before requesting commit approval.
 - Keep `mypy --strict` green on `core`, `cache`, `validation`, `policy`, zero `ResourceWarning`s, and zero unbaselined `detect-secrets` hits.

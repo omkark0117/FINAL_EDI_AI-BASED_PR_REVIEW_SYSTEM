@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
 
@@ -22,6 +22,12 @@ from reflexiguard.github.auth import resolve_github_auth
 from reflexiguard.github.client import GitHubClient
 from reflexiguard.llm.ollama import OllamaProvider
 from reflexiguard.llm.provider import OllamaHealth
+from reflexiguard.policy.estimators import (
+    DEFAULT_PARAMS_PATH,
+    PolicyArtifact,
+    load_policy_artifact,
+)
+from reflexiguard.policy.learn import save_policy_artifact, train_policy_from_examples
 
 app = typer.Typer(
     name="reflexiguard",
@@ -37,8 +43,13 @@ app.add_typer(github_app, name="github")
 app.add_typer(cache_app, name="cache")
 ollama_app = typer.Typer(help="Local Ollama daemon health, models, and configuration.")
 benchmark_app = typer.Typer(help="Local LLM and replay benchmarking commands.")
+policy_app = typer.Typer(
+    help="Cost-aware VOI escalation policy inspection, training, and replay.",
+    no_args_is_help=True,
+)
 app.add_typer(ollama_app, name="ollama")
 app.add_typer(benchmark_app, name="benchmark")
+app.add_typer(policy_app, name="policy")
 
 _ALLOWED_SELF_REVIEW_ROOTS = ("src/", "tests/", "scripts/", "benchmarks/")
 
@@ -50,6 +61,12 @@ def _load_effective_settings(config_path: Path | None) -> Settings:
     if default_toml.is_file():
         return Settings.from_toml(default_toml)
     return Settings()
+
+
+def _ensure_benchmarks_importable() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "benchmarks").is_dir() and str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
 
 
 def _parse_review_arm(raw_arm: str) -> Arm:
@@ -65,6 +82,13 @@ def _parse_review_arm(raw_arm: str) -> Arm:
     raise typer.BadParameter(
         f"Unsupported review depth/arm {raw_arm!r}; valid values are A0, A1, A2, A3."
     )
+
+
+def _parse_review_depth(raw_depth: str) -> tuple[Arm | None, bool]:
+    upper = raw_depth.strip().upper()
+    if upper == "AUTO":
+        return None, True
+    return _parse_review_arm(upper), False
 
 
 def _resolve_pr_target(
@@ -159,9 +183,13 @@ def _format_review_summary(result: ReviewResult, *, dry_run: bool) -> dict[str, 
         "dry_run": dry_run,
         "findings_count": len(result.findings),
         "dropped_findings": result.dropped_findings,
+        "decisions_count": len(result.decisions),
+        "escalated_to_human": result.escalated_to_human,
+        "escalation_reasons": list(result.escalation_reasons),
         "partial_reasons": list(result.partial_reasons),
         "timings": dict(result.timings),
         "findings": [f.model_dump(mode="json") for f in result.findings],
+        "decisions": [d.model_dump(mode="json") for d in result.decisions],
     }
 
 
@@ -289,10 +317,10 @@ def review_pr(
     ] = None,
     pr_opt: Annotated[int | None, typer.Option("--pr", min=1, help="Pull request number.")] = None,
     depth: Annotated[
-        str | None, typer.Option("--depth", help="Review depth (A0, A1, A2, or A3).")
+        str | None, typer.Option("--depth", help="Review depth (A0, A1, A2, A3, or auto).")
     ] = None,
     arm: Annotated[
-        str | None, typer.Option("--arm", help="Alias for --depth (A0, A1, A2, or A3).")
+        str | None, typer.Option("--arm", help="Alias for --depth (A0, A1, A2, A3, or auto).")
     ] = None,
     publish: Annotated[
         bool,
@@ -314,7 +342,7 @@ def review_pr(
     ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
-    """Run deterministic A0/A1 or local-LLM A2/A3 review on a GitHub Pull Request."""
+    """Run deterministic A0/A1, local-LLM A2/A3, or auto VOI policy review on a GitHub PR."""
     resolved_owner, resolved_repo, resolved_pr = _resolve_pr_target(
         owner,
         repo,
@@ -324,7 +352,7 @@ def review_pr(
     )
     settings = _load_effective_settings(config)
     raw_depth = depth or arm or settings.llm.default_review_depth
-    parsed_arm = _parse_review_arm(raw_depth)
+    parsed_arm, use_policy = _parse_review_depth(raw_depth)
     dry_run = not publish
 
     try:
@@ -348,6 +376,7 @@ def review_pr(
                     repo=resolved_repo,
                     pr_number=resolved_pr,
                     arm=parsed_arm,
+                    route_with_policy=use_policy,
                     dry_run=dry_run,
                 )
 
@@ -441,11 +470,11 @@ def self_review(
     base: Annotated[str, typer.Option("--base", help="Git ref to diff against.")] = "HEAD",
     depth: Annotated[
         str | None,
-        typer.Option("--depth", help="Review depth (A0, A1, A2, or A3)."),
+        typer.Option("--depth", help="Review depth (A0, A1, A2, A3, or auto)."),
     ] = None,
     arm: Annotated[
         str,
-        typer.Option("--arm", help="Review arm alias (A0, A1, A2, or A3)."),
+        typer.Option("--arm", help="Review arm alias (A0, A1, A2, A3, or auto)."),
     ] = "A1",
     fail_on_high: Annotated[
         bool,
@@ -461,7 +490,7 @@ def self_review(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON summary.")] = False,
 ) -> None:
     """Run local dry-run review over pending repository changes."""
-    parsed_arm = _parse_review_arm(depth or arm)
+    parsed_arm, use_policy = _parse_review_depth(depth or arm)
     settings = _load_effective_settings(config)
     diff_text = _collect_local_diff(repo_root, base, settings.budget.max_bytes_per_file)
 
@@ -471,6 +500,7 @@ def self_review(
             repo_root=repo_root,
             diff_text=diff_text,
             arm=parsed_arm,
+            route_with_policy=use_policy,
         )
 
     result = asyncio.run(_run())
@@ -660,9 +690,7 @@ def benchmark_models(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """Run local LLM benchmark harness on non-sealed dev/val dataset cases."""
-    repo_root = Path(__file__).resolve().parents[3]
-    if (repo_root / "benchmarks").is_dir() and str(repo_root) not in sys.path:
-        sys.path.insert(0, str(repo_root))
+    _ensure_benchmarks_importable()
     from benchmarks.model_bench import (
         format_model_bench_markdown,
         run_model_benchmark,
@@ -704,6 +732,326 @@ def benchmark_models(
         typer.echo(json.dumps(report.to_dict(), indent=2))
     else:
         typer.echo(format_model_bench_markdown(report))
+
+
+def _parse_splits_option(raw_splits: str) -> tuple[Literal["dev", "val"], ...]:
+    raw_items = [s.strip().lower() for s in raw_splits.split(",") if s.strip()]
+    if not raw_items:
+        raise typer.BadParameter("At least one split ('dev' or 'val') must be specified.")
+    if "sealed_test" in raw_items:
+        typer.echo(
+            "Forbidden: 'sealed_test' split is locked for Phase 7 final evaluation.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    validated: list[Literal["dev", "val"]] = []
+    for item in raw_items:
+        if item == "dev":
+            validated.append("dev")
+        elif item == "val":
+            validated.append("val")
+        else:
+            raise typer.BadParameter(f"Unsupported split {item!r}; allowed: 'dev', 'val'.")
+    return tuple(validated)
+
+
+@policy_app.command("status")
+def policy_status(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Inspect active VOI policy configuration, artifact status, and cold-start state."""
+    settings = _load_effective_settings(config)
+    source_path = settings.policy.params_path or DEFAULT_PARAMS_PATH
+    loaded = load_policy_artifact(
+        settings.policy.params_path,
+        cold_start_min_samples=settings.policy.cold_start_min_samples,
+    )
+    art = loaded.artifact
+    payload = {
+        "mode": settings.policy.mode,
+        "params_path": str(source_path),
+        "fallback_used": loaded.fallback_used,
+        "load_error": loaded.error,
+        "policy_status": art.policy_status,
+        "policy_version": art.policy_version,
+        "feature_schema_version": art.feature_schema_version,
+        "sample_count": art.sample_count,
+        "cold_start_min_samples": settings.policy.cold_start_min_samples,
+        "lambda_shadow_price": settings.policy.lambda_shadow_price,
+        "max_review_depth": settings.policy.max_review_depth,
+        "calibration_metrics": dict(art.calibration_metrics),
+    }
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(
+            f"Policy status={art.policy_status} version={art.policy_version} "
+            f"schema={art.feature_schema_version} samples={art.sample_count}/"
+            f"{settings.policy.cold_start_min_samples} lambda={settings.policy.lambda_shadow_price}"
+        )
+        typer.echo(f"Artifact: {source_path} (fallback_used={loaded.fallback_used})")
+        if loaded.error:
+            typer.echo(f"Warning: {loaded.error}", err=True)
+
+
+@policy_app.command("validate")
+def policy_validate(
+    params: Annotated[
+        Path | None,
+        typer.Option("--params", help="Explicit policy artifact JSON path."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Validate policy parameter JSON schema, priors, and calibration bounds."""
+    settings = _load_effective_settings(config)
+    target = params if params is not None else settings.policy.params_path
+    source_path = target or DEFAULT_PARAMS_PATH
+    loaded = load_policy_artifact(
+        target,
+        cold_start_min_samples=settings.policy.cold_start_min_samples,
+    )
+    valid = (not loaded.fallback_used) and (loaded.artifact.policy_status != "INVALID_FALLBACK")
+    payload = {
+        "valid": valid,
+        "source_path": str(source_path),
+        "policy_status": loaded.artifact.policy_status,
+        "policy_version": loaded.artifact.policy_version,
+        "feature_schema_version": loaded.artifact.feature_schema_version,
+        "sample_count": loaded.artifact.sample_count,
+        "error": loaded.error,
+    }
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(
+            f"Policy artifact valid={valid} status={loaded.artifact.policy_status} "
+            f"source={source_path}"
+        )
+    if not valid:
+        raise typer.Exit(code=1)
+
+
+@policy_app.command("train")
+def policy_train(
+    splits: Annotated[
+        str,
+        typer.Option("--splits", help="Comma-separated non-sealed training splits (dev,val)."),
+    ] = "dev",
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Output path to write trained policy JSON artifact."),
+    ] = None,
+    write: Annotated[
+        bool,
+        typer.Option(
+            "--write/--no-write",
+            help="Overwrite configured params_path or bundled JSON.",
+        ),
+    ] = False,
+    cold_start_min: Annotated[
+        int | None,
+        typer.Option(
+            "--cold-start-min",
+            min=200,
+            help="Minimum distinct samples (>=200) to activate LEARNED mode.",
+        ),
+    ] = None,
+    l2_reg: Annotated[
+        float,
+        typer.Option("--l2", min=0.001, help="L2 regularization strength."),
+    ] = 1.0,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON summary.")] = False,
+) -> None:
+    """Train or update VOI policy artifact from non-sealed benchmark/telemetry splits."""
+    _ensure_benchmarks_importable()
+    from benchmarks.policy_eval import build_examples_from_benchmark_splits
+
+    parsed_splits = _parse_splits_option(splits)
+    settings = _load_effective_settings(config)
+    min_samples = (
+        cold_start_min if cold_start_min is not None else settings.policy.cold_start_min_samples
+    )
+
+    examples, ds_hash = build_examples_from_benchmark_splits(splits=parsed_splits)
+    summary = train_policy_from_examples(
+        examples,
+        cold_start_min_samples=min_samples,
+        l2_reg=l2_reg,
+        dataset_hash=ds_hash,
+    )
+
+    written_path: Path | None = None
+    if out is not None:
+        written_path = save_policy_artifact(summary.artifact, out)
+    elif write:
+        target = settings.policy.params_path or DEFAULT_PARAMS_PATH
+        written_path = save_policy_artifact(summary.artifact, target)
+
+    pos_count = sum(1 for ex in examples if ex.defect_label > 0)
+    pos_rate = pos_count / len(examples) if examples else 0.0
+    payload = {
+        "policy_status": summary.artifact.policy_status,
+        "policy_version": summary.artifact.policy_version,
+        "sample_count": summary.artifact.sample_count,
+        "positive_rate": round(pos_rate, 4),
+        "cold_start_active": summary.cold_start_active,
+        "cold_start_min_samples": min_samples,
+        "ece": summary.calibration.ece,
+        "brier_score": summary.calibration.brier_score,
+        "log_loss": summary.calibration.log_loss,
+        "written_path": str(written_path) if written_path else None,
+        "notes": summary.artifact.notes,
+    }
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(
+            f"Trained policy status={summary.artifact.policy_status} "
+            f"samples={summary.artifact.sample_count} (cold_start={summary.cold_start_active}) "
+            f"brier={summary.calibration.brier_score:.4f} ece={summary.calibration.ece:.4f}"
+        )
+        if written_path:
+            typer.echo(f"Saved policy artifact -> {written_path}")
+
+
+@policy_app.command("replay")
+def policy_replay(
+    splits: Annotated[
+        str,
+        typer.Option("--splits", help="Comma-separated non-sealed replay splits (dev,val)."),
+    ] = "dev,val",
+    params: Annotated[
+        Path | None,
+        typer.Option("--params", help="Optional policy artifact JSON path."),
+    ] = None,
+    lambda_price: Annotated[
+        float | None,
+        typer.Option("--lambda-price", min=0.0, help="Override lambda cost shadow price."),
+    ] = None,
+    available_ram: Annotated[
+        float,
+        typer.Option("--available-ram", min=0.2, help="Simulated available RAM in GiB."),
+    ] = 6.0,
+    deadline_sec: Annotated[
+        float,
+        typer.Option("--deadline-sec", min=5.0, help="Simulated remaining PR deadline (sec)."),
+    ] = 180.0,
+    llm_unavailable: Annotated[
+        bool,
+        typer.Option("--llm-unavailable", help="Simulate Ollama daemon unavailable."),
+    ] = False,
+    ablations: Annotated[
+        bool,
+        typer.Option("--ablations/--no-ablations", help="Include ablation sweeps."),
+    ] = False,
+    json_out: Annotated[
+        Path | None,
+        typer.Option("--json-out", help="Optional path to save replay JSON report."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON report.")] = False,
+) -> None:
+    """Evaluate VOI policy and baselines via offline replay on dev/val splits only."""
+    _ensure_benchmarks_importable()
+    from benchmarks.policy_eval import (
+        format_policy_comparison_markdown,
+        run_policy_ablations,
+        run_policy_comparison,
+    )
+
+    parsed_splits = _parse_splits_option(splits)
+    settings = _load_effective_settings(config)
+    if lambda_price is not None:
+        settings = settings.model_copy(
+            update={
+                "policy": settings.policy.model_copy(update={"lambda_shadow_price": lambda_price})
+            }
+        )
+    artifact: PolicyArtifact | None = None
+    if params is not None:
+        loaded = load_policy_artifact(
+            params,
+            cold_start_min_samples=settings.policy.cold_start_min_samples,
+        )
+        artifact = loaded.artifact
+
+    report = run_policy_comparison(
+        splits=parsed_splits,
+        artifact=artifact,
+        settings=settings,
+        available_ram_gib=available_ram,
+        deadline_remaining_sec=deadline_sec,
+        llm_available=not llm_unavailable,
+    )
+    out_dict = report.to_dict()
+    if ablations:
+        out_dict["ablations"] = run_policy_ablations(
+            splits=parsed_splits,
+            artifact=artifact,
+            settings=settings,
+        )
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(out_dict, indent=2), encoding="utf-8")
+
+    if json_output:
+        typer.echo(json.dumps(out_dict, indent=2))
+    else:
+        typer.echo(format_policy_comparison_markdown(report))
+
+
+@policy_app.command("decisions")
+def policy_decisions(
+    run_id: Annotated[
+        str | None,
+        typer.Option("--run-id", help="Filter decisions by review run_id."),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", min=1, max=500, help="Maximum recent decisions to show."),
+    ] = 20,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON list.")] = False,
+) -> None:
+    """List persisted VOI routing decisions from SQLite cache."""
+    settings = _load_effective_settings(config)
+    db_path = settings.storage.db_path
+    if not db_path.exists():
+        rows: list[dict[str, Any]] = []
+    else:
+        with SQLiteStore(db_path) as store:
+            rows = store.list_decisions(run_id=run_id, limit=limit)
+
+    if json_output:
+        typer.echo(json.dumps({"count": len(rows), "decisions": rows}, indent=2))
+    else:
+        typer.echo(f"Persisted decisions ({len(rows)}):")
+        for row in rows:
+            dec = row.get("decision", {})
+            typer.echo(
+                f"  - run={row.get('run_id')} unit={row.get('unit_id')} "
+                f"arm={dec.get('chosen_arm')} voi={dec.get('voi')} "
+                f"rules={dec.get('hard_rule_hits')}"
+            )
 
 
 def main() -> None:

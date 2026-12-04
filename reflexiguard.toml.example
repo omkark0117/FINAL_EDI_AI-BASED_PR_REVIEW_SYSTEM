@@ -60,3 +60,13 @@ target_branch = "v2/dev"
 open_pr = false
 coverage_min_overall = 80.0
 coverage_min_critical = 90.0
+
+[policy]
+mode = "auto"
+# params_path = "src/reflexiguard/policy/params.json"
+lambda_shadow_price = 0.04
+cold_start_min_samples = 200
+max_review_depth = "A3"
+uncertain_prob_low = 0.35
+uncertain_prob_high = 0.65
+exploration_epsilon = 0.0

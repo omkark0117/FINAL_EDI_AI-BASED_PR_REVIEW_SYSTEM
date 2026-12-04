@@ -23,3 +23,4 @@
 | [ADR-004-benchmark-v0-and-replay.md](../adr/ADR-004-benchmark-v0-and-replay.md) | Accepted | 2026-12-03 | ADR-004: Benchmark Dataset v0, Deterministic Split Isolation, and Replay Harness |
 | [ADR-005-dependencies-and-push-gate.md](../adr/ADR-005-dependencies-and-push-gate.md) | Accepted | 2026-12-03 | ADR-005: Dependency Inventory and Manual-Approval Push Gate (`scripts/ship.py`) |
 | [ADR-006-local-llm-and-a2-a3-pipeline.md](../adr/ADR-006-local-llm-and-a2-a3-pipeline.md) | Accepted | 2026-12-04 | ADR-006: Local Ollama LLM Provider, Context Retrieval, and A2/A3 Arms |
+| [ADR-007-cost-aware-voi-policy.md](../adr/ADR-007-cost-aware-voi-policy.md) | Accepted | 2026-12-04 | ADR-007: Learned Cost-Aware VOI Escalation Policy (`policy/`) |

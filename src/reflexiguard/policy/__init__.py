@@ -1,1 +1,81 @@
-"""Hard rules, features, calibrated estimators, and VOI escalation policy."""
+"""Hard rules, features, calibrated estimators, VOI router, and offline trainer."""
+
+from reflexiguard.policy.estimators import (
+    DEFAULT_PARAMS_PATH,
+    SEVERITY_WEIGHTS,
+    BetaPrior,
+    PolicyArtifact,
+    PolicyLoadResult,
+    default_cold_start_artifact,
+    estimate_arm_cost_sec,
+    estimate_defect_probability,
+    estimate_detection_rate,
+    estimate_expected_severity,
+    estimate_incremental_detection_gain,
+    load_policy_artifact,
+    sigmoid,
+)
+from reflexiguard.policy.features import (
+    FEATURE_NAMES,
+    FEATURE_SCHEMA_VERSION,
+    ExtractedFeatures,
+    extract_unit_features,
+    normalize_feature_dict,
+)
+from reflexiguard.policy.hardrules import ARM_RANK, HardRuleEvaluation, evaluate_hard_rules
+from reflexiguard.policy.learn import (
+    CalibrationBin,
+    CalibrationReport,
+    LabeledUnitExample,
+    TrainingSummary,
+    compute_beta_posterior,
+    evaluate_calibration,
+    fit_logistic_regression,
+    fit_platt_calibration,
+    save_policy_artifact,
+    train_policy_from_examples,
+)
+from reflexiguard.policy.voi import (
+    PolicyDecision,
+    VOIStepEvaluation,
+    build_safe_fallback_decision,
+    evaluate_unit_policy,
+)
+
+__all__ = [
+    "ARM_RANK",
+    "DEFAULT_PARAMS_PATH",
+    "FEATURE_NAMES",
+    "FEATURE_SCHEMA_VERSION",
+    "SEVERITY_WEIGHTS",
+    "BetaPrior",
+    "CalibrationBin",
+    "CalibrationReport",
+    "ExtractedFeatures",
+    "HardRuleEvaluation",
+    "LabeledUnitExample",
+    "PolicyArtifact",
+    "PolicyDecision",
+    "PolicyLoadResult",
+    "TrainingSummary",
+    "VOIStepEvaluation",
+    "build_safe_fallback_decision",
+    "compute_beta_posterior",
+    "default_cold_start_artifact",
+    "estimate_arm_cost_sec",
+    "estimate_defect_probability",
+    "estimate_detection_rate",
+    "estimate_expected_severity",
+    "estimate_incremental_detection_gain",
+    "evaluate_calibration",
+    "evaluate_hard_rules",
+    "evaluate_unit_policy",
+    "extract_unit_features",
+    "fit_logistic_regression",
+    "fit_platt_calibration",
+    "load_policy_artifact",
+    "normalize_feature_dict",
+    "save_policy_artifact",
+    "sigmoid",
+    "train_policy_from_examples",
+]

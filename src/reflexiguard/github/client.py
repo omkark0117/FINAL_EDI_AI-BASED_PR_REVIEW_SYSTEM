@@ -7,6 +7,7 @@ import base64
 import contextlib
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -636,6 +637,50 @@ class GitHubClient:
             "PATCH",
             f"/repos/{owner}/{repo}/issues/comments/{comment_id}",
             json_body={"body": body},
+            deadline=deadline,
+            use_etag=False,
+        )
+        return dict(data) if isinstance(data, dict) else {}
+
+    async def add_issue_labels(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        labels: Sequence[str],
+        *,
+        deadline: Deadline | None = None,
+    ) -> list[dict[str, Any]]:
+        """Apply labels (e.g., `needs-human-review`) to a pull request."""
+        clean = [lbl.strip() for lbl in labels if lbl.strip()]
+        if not clean:
+            return []
+        data = await self.request_json(
+            "POST",
+            f"/repos/{owner}/{repo}/issues/{pr_number}/labels",
+            json_body={"labels": clean},
+            deadline=deadline,
+            use_etag=False,
+        )
+        return [dict(item) for item in data] if isinstance(data, list) else []
+
+    async def request_pull_request_reviewers(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        reviewers: Sequence[str],
+        *,
+        deadline: Deadline | None = None,
+    ) -> dict[str, Any]:
+        """Request human reviewers on a pull request when escalation triggers."""
+        clean = [rev.strip().lstrip("@") for rev in reviewers if rev.strip()]
+        if not clean:
+            return {}
+        data = await self.request_json(
+            "POST",
+            f"/repos/{owner}/{repo}/pulls/{pr_number}/requested_reviewers",
+            json_body={"reviewers": clean},
             deadline=deadline,
             use_etag=False,
         )

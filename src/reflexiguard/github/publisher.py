@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from typing import Any
 from reflexiguard.cache.keys import sha256_text
 from reflexiguard.cache.store import SQLiteStore
 from reflexiguard.core.deadline import Deadline
+from reflexiguard.core.errors import GitHubAPIError
 from reflexiguard.core.models import Finding, ReviewResult, ReviewStatus, Severity
 from reflexiguard.github.client import GitHubClient
 from reflexiguard.validation.fingerprint import (
@@ -31,6 +33,7 @@ class PublishSummary:
     summary_action: str
     comment_ids: tuple[int, ...] = ()
     summary_body: str = ""
+    escalation_applied: bool = False
 
 
 class ReviewPublisher:
@@ -45,10 +48,14 @@ class ReviewPublisher:
         *,
         store: SQLiteStore | None = None,
         dry_run: bool = True,
+        escalation_label: str = "needs-human-review",
+        fallback_reviewers: Sequence[str] = (),
     ) -> None:
         self._client = client
         self._store = store
         self._dry_run = dry_run
+        self._escalation_label = escalation_label
+        self._fallback_reviewers = tuple(fallback_reviewers)
 
     @property
     def dry_run(self) -> bool:
@@ -120,9 +127,101 @@ class ReviewPublisher:
         else:
             lines.extend(["", "No validated static findings reported."])
 
+        if result.escalated_to_human:
+            lines.extend(["", "### Human Escalation Required"])
+            for reason in result.escalation_reasons or ("Explicit human review required (A4).",):
+                lines.append(f"- {reason}")
+
+        if result.decisions:
+            arm_summary = Counter(d.chosen_arm.value for d in result.decisions)
+            summary_str = ", ".join(f"{k}={v}" for k, v in sorted(arm_summary.items()))
+            lines.extend(
+                ["", f"### Policy Decisions ({len(result.decisions)} units: {summary_str})"]
+            )
+            for d in result.decisions[:10]:
+                lines.append(f"- `{d.unit_id}` -> `{d.chosen_arm.value}` ({d.rationale})")
+
         lines.append("")
         lines.append(format_summary_marker(result.pr.pr_number))
         return "\n".join(lines)
+
+    async def _apply_human_escalation(
+        self,
+        *,
+        result: ReviewResult,
+        existing_escalation_fps: set[str],
+        deadline: Deadline | None,
+    ) -> bool:
+        """Idempotently apply escalation label and fallback reviewers on GitHub."""
+        if not result.escalated_to_human or self._client is None:
+            return False
+
+        repo_slug = f"{result.pr.owner}/{result.pr.repo}"
+        applied = False
+
+        label = self._escalation_label.strip()
+        label_fp = sha256_text(f"escalation:label:{repo_slug}#{result.pr.pr_number}:{label}")
+        if label and label_fp not in existing_escalation_fps:
+            with contextlib.suppress(GitHubAPIError):
+                await self._client.add_issue_labels(
+                    result.pr.owner,
+                    result.pr.repo,
+                    result.pr.pr_number,
+                    [label],
+                    deadline=deadline,
+                )
+                applied = True
+                if self._store is not None:
+                    self._store.upsert_published_finding(
+                        fingerprint=label_fp,
+                        repo=repo_slug,
+                        pr_number=result.pr.pr_number,
+                        comment_id=None,
+                        body_sha256=label_fp,
+                        head_sha=result.pr.head_sha,
+                        status="escalation",
+                    )
+
+        author_lc = result.pr.author.strip().lstrip("@").lower()
+        clean_revs = list(
+            dict.fromkeys(
+                rev.strip().lstrip("@")
+                for rev in self._fallback_reviewers
+                if rev.strip().lstrip("@") and rev.strip().lstrip("@").lower() != author_lc
+            )
+        )
+        pending_revs = [
+            rev
+            for rev in clean_revs
+            if sha256_text(f"escalation:reviewer:{repo_slug}#{result.pr.pr_number}:{rev.lower()}")
+            not in existing_escalation_fps
+        ]
+        if pending_revs:
+            with contextlib.suppress(GitHubAPIError):
+                await self._client.request_pull_request_reviewers(
+                    result.pr.owner,
+                    result.pr.repo,
+                    result.pr.pr_number,
+                    pending_revs,
+                    deadline=deadline,
+                )
+                applied = True
+                if self._store is not None:
+                    for rev in pending_revs:
+                        rev_fp = sha256_text(
+                            f"escalation:reviewer:{repo_slug}#{result.pr.pr_number}:{rev.lower()}"
+                        )
+                        self._store.upsert_published_finding(
+                            fingerprint=rev_fp,
+                            repo=repo_slug,
+                            pr_number=result.pr.pr_number,
+                            comment_id=None,
+                            body_sha256=rev_fp,
+                            head_sha=result.pr.head_sha,
+                            status="escalation",
+                        )
+
+        return applied
 
     async def publish(
         self,
@@ -134,6 +233,7 @@ class ReviewPublisher:
         """Publish review comments idempotently (or render dry-run preview)."""
         inline_list = list(inline_candidates if inline_candidates is not None else result.findings)
         existing_fps: set[str] = set()
+        existing_escalation_fps: set[str] = set()
         existing_summary_id: int | None = None
 
         repo_slug = f"{result.pr.owner}/{result.pr.repo}"
@@ -144,7 +244,10 @@ class ReviewPublisher:
             ):
                 fp = row.get("fingerprint")
                 if isinstance(fp, str):
-                    existing_fps.add(fp)
+                    if row.get("status") == "escalation":
+                        existing_escalation_fps.add(fp)
+                    else:
+                        existing_fps.add(fp)
 
         if self._client is not None and not self._dry_run:
             review_comments = await self._client.list_review_comments(
@@ -253,6 +356,12 @@ class ReviewPublisher:
                 comment_ids.append(int(created["id"]))
             summary_action = "created"
 
+        escalation_applied = await self._apply_human_escalation(
+            result=result,
+            existing_escalation_fps=existing_escalation_fps,
+            deadline=deadline,
+        )
+
         return PublishSummary(
             dry_run=False,
             published_inline=len(to_publish),
@@ -261,4 +370,5 @@ class ReviewPublisher:
             summary_action=summary_action,
             comment_ids=tuple(comment_ids),
             summary_body=summary_body,
+            escalation_applied=escalation_applied,
         )

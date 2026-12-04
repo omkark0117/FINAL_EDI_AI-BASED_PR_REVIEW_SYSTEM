@@ -146,6 +146,31 @@ class ShipSettings(BaseModel):
     coverage_min_critical: float = Field(default=90.0, ge=0.0, le=100.0)
 
 
+class PolicySettings(BaseModel):
+    """Cost-aware VOI escalation policy configuration."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: Literal["manual", "auto"] = "auto"
+    params_path: Path | None = None
+    lambda_shadow_price: float = Field(default=0.04, ge=0.0, le=10.0)
+    cold_start_min_samples: int = Field(default=200, ge=200, le=100_000)
+    max_review_depth: Literal["A1", "A2", "A3"] = "A3"
+    uncertain_prob_low: float = Field(default=0.35, ge=0.0, le=1.0)
+    uncertain_prob_high: float = Field(default=0.65, ge=0.0, le=1.0)
+    exploration_epsilon: float = Field(default=0.0, ge=0.0, le=0.25)
+
+    @model_validator(mode="after")
+    def _validate_uncertainty_band(self) -> PolicySettings:
+        if self.uncertain_prob_low > self.uncertain_prob_high:
+            raise ValueError("uncertain_prob_low must be <= uncertain_prob_high.")
+        if self.uncertain_prob_high - self.uncertain_prob_low < 0.05:
+            raise ValueError(
+                "Uncertainty band (uncertain_prob_high - uncertain_prob_low) must be >= 0.05."
+            )
+        return self
+
+
 class Settings(BaseSettings):
     """Root application settings loaded from TOML + REFLEXIGUARD_* overrides."""
 
@@ -164,6 +189,7 @@ class Settings(BaseSettings):
     storage: StorageSettings = Field(default_factory=StorageSettings)
     github: GitHubSettings = Field(default_factory=GitHubSettings)
     ship: ShipSettings = Field(default_factory=ShipSettings)
+    policy: PolicySettings = Field(default_factory=PolicySettings)
 
     @classmethod
     def settings_customise_sources(

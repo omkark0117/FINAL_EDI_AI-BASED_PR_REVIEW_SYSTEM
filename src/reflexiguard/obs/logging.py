@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -56,13 +57,17 @@ class StructuredLogger:
         run_id: str,
         pr: str = "",
         head_sha: str = "",
+        max_records: int | None = 1000,
     ) -> None:
+        if max_records is not None and max_records < 0:
+            raise ValueError("max_records must be >= 0 or None.")
         self.log_path = log_path
         self.run_id = run_id
         self.pr = pr
         self.head_sha = head_sha
+        self.max_records = max_records
         self._lock = threading.Lock()
-        self.records: list[dict[str, Any]] = []
+        self.records: deque[dict[str, Any]] = deque(maxlen=max_records)
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
 

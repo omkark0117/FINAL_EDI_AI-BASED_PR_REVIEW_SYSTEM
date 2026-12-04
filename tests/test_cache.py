@@ -248,3 +248,79 @@ def test_sqlite_store_concurrent_writers_race_safety(tmp_path: Path) -> None:
         for w in range(8):
             row = store.get_file_hash(repo="o/r", head_sha="sha1", path=f"file_{w}_14.py")
             assert row is not None and row["content_sha256"] == f"h_{w}_14"
+
+
+@pytest.mark.unit
+def test_sqlite_store_concurrent_readers_and_writers(tmp_path: Path) -> None:
+    db_path = tmp_path / "rw_concurrent.db"
+    store = SQLiteStore(db_path)
+    try:
+        store.upsert_file_hash(repo="o/r", head_sha="sha1", path="shared.py", content_sha256="init")
+        store.put_scan_result(
+            cache_key="shared-scan",
+            unit_id="u1",
+            scanner="ruff",
+            result_payload={"ok": True},
+            ttl_sec=600.0,
+        )
+        store.upsert_repo_doc(
+            doc_id="doc-shared",
+            repo="o/r",
+            path="SECURITY.md",
+            heading="Auth",
+            content="Always verify tokens",
+            content_sha256="d1",
+        )
+
+        def _writer(wid: int) -> None:
+            for i in range(25):
+                store.upsert_file_hash(
+                    repo="o/r",
+                    head_sha="sha1",
+                    path="shared.py",
+                    content_sha256=f"w{wid}-{i}",
+                )
+                store.record_model_perf(
+                    model="qwen2.5-coder:3b",
+                    quant="Q4_K_M",
+                    num_ctx=4096,
+                    num_thread=8,
+                    backend="cpu",
+                    load_sec=3.0,
+                    prompt_tok_per_sec=40.0 + i,
+                    gen_tok_per_sec=9.0,
+                    peak_rss_mib=2100.0,
+                )
+
+        def _reader(_rid: int) -> list[bool]:
+            checks: list[bool] = []
+            for _ in range(30):
+                fh = store.get_file_hash(repo="o/r", head_sha="sha1", path="shared.py")
+                scan = store.get_scan_result("shared-scan")
+                perf = store.query_model_perf(
+                    model="qwen2.5-coder:3b",
+                    quant="Q4_K_M",
+                    num_ctx=4096,
+                    num_thread=8,
+                    backend="cpu",
+                )
+                docs = store.search_repo_docs(repo="o/r", query="tokens")
+                checks.append(
+                    fh is not None
+                    and scan == {"ok": True}
+                    and isinstance(perf, list)
+                    and len(docs) == 1
+                )
+            return checks
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            writer_futs = [pool.submit(_writer, i) for i in range(4)]
+            reader_futs = [pool.submit(_reader, i) for i in range(4)]
+            for wf in writer_futs:
+                wf.result()
+            for rf in reader_futs:
+                assert all(rf.result())
+    finally:
+        store.close()
+        # Idempotent close check
+        store.close()

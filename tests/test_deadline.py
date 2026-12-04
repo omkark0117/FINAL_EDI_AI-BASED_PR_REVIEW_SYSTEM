@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 
 import pytest
 
@@ -96,8 +97,6 @@ async def test_run_with_deadline_success_and_timeout() -> None:
     dl_expired = Deadline.start(5.0, clock=clock)
     clock.advance(6.0)
     coro = fast()
-    try:
-        with pytest.raises(DeadlineExceededError):
-            await run_with_deadline(coro, dl_expired, context="expired")
-    finally:
-        coro.close()
+    with pytest.raises(DeadlineExceededError):
+        await run_with_deadline(coro, dl_expired, context="expired")
+    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED

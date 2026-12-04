@@ -197,3 +197,34 @@ async def test_scheduler_llm_slot_and_singleflight() -> None:
 
     with pytest.raises(RuntimeError, match="boom"):
         await sched.run_singleflight("err-key", boom)
+
+
+@pytest.mark.unit
+def test_resource_manager_cpu_baseline_priming(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[float | None] = []
+    readings = iter([0.0, 42.5])
+
+    def _fake_cpu_percent(interval: float | None = None) -> float:
+        calls.append(interval)
+        return next(readings)
+
+    monkeypatch.setattr("reflexiguard.resources.manager.psutil.cpu_percent", _fake_cpu_percent)
+
+    # Injected sampler must not trigger psutil baseline priming
+    injected_calls = {"n": 0}
+
+    def _injected() -> SystemSample:
+        injected_calls["n"] += 1
+        return SystemSample(1.0, 3.5, 15.69, 0.2, 5.0, 12.0, 100.0, 0.0)
+
+    rm_mock = ResourceManager(ResourceSettings(), sampler=_injected)
+    assert calls == []
+    assert injected_calls["n"] == 0
+    assert rm_mock.sample_once().cpu_percent == 12.0
+
+    # Real psutil path primes baseline at __init__, so first sample_once gets the delta (42.5)
+    rm_real = ResourceManager(ResourceSettings())
+    assert calls == [None]
+    first = rm_real.sample_once()
+    assert calls == [None, None]
+    assert first.cpu_percent == 42.5

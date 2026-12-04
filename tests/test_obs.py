@@ -78,3 +78,29 @@ def test_metrics_collector_and_perf_report(tmp_path: Path) -> None:
     data = json.loads(report_path.read_text(encoding="utf-8"))
     assert data["status"] == "COMPLETE"
     assert "ghp_" not in json.dumps(data)
+
+
+@pytest.mark.unit
+def test_structured_logger_in_memory_bound_and_jsonl(tmp_path: Path) -> None:
+    default_logger = StructuredLogger(None, run_id="default")
+    assert default_logger.max_records == 1000
+
+    with pytest.raises(ValueError, match="max_records"):
+        StructuredLogger(None, run_id="bad", max_records=-1)
+
+    bounded_log = tmp_path / "bounded.jsonl"
+    logger = StructuredLogger(bounded_log, run_id="run-b", max_records=3)
+    for i in range(5):
+        logger.log("info", f"ev_{i}", auth_header="Bearer " + "X" * 20)
+
+    assert len(logger.records) == 3
+    assert [r["event"] for r in logger.records] == ["ev_2", "ev_3", "ev_4"]
+    jsonl_lines = bounded_log.read_text(encoding="utf-8").splitlines()
+    assert len(jsonl_lines) == 5
+    assert all("Bearer" not in line and "***REDACTED***" in line for line in jsonl_lines)
+
+    zero_log = tmp_path / "zero.jsonl"
+    zero_logger = StructuredLogger(zero_log, run_id="run-z", max_records=0)
+    zero_logger.log("info", "only_disk", idx=1)
+    assert len(zero_logger.records) == 0
+    assert len(zero_log.read_text(encoding="utf-8").splitlines()) == 1

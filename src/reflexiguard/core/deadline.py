@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import Callable, Coroutine
 from typing import TypeVar
@@ -115,8 +116,17 @@ async def run_with_deadline(
     *,
     context: str = "",
 ) -> T:
-    """Await ``coro`` bounded strictly by ``deadline.remaining()``."""
-    rem = deadline.check(context)
+    """Await ``coro`` bounded strictly by ``deadline.remaining()``.
+
+    Closes ``coro`` safely if it has not started yet and the deadline has
+    already expired, preventing ``RuntimeWarning: coroutine was never awaited``.
+    """
+    try:
+        rem = deadline.check(context)
+    except BaseException:
+        if inspect.iscoroutine(coro) and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
+            coro.close()
+        raise
     try:
         return await asyncio.wait_for(coro, timeout=rem)
     except TimeoutError as exc:

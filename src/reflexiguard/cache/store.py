@@ -35,6 +35,7 @@ class SQLiteStore:
             isolation_level=None,
             timeout=busy_timeout_ms / 1000.0,
         )
+        self._closed = False
         try:
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -62,7 +63,13 @@ class SQLiteStore:
 
     def close(self) -> None:
         with self._write_lock:
-            self._conn.close()
+            if not self._closed:
+                self._conn.close()
+                self._closed = True
+
+    def _run_read(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        with self._write_lock:
+            return fn(self._conn)
 
     def _run_write(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         with self._write_lock:
@@ -103,10 +110,12 @@ class SQLiteStore:
         )
 
     def get_file_hash(self, *, repo: str, head_sha: str, path: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            "SELECT * FROM file_hashes WHERE repo=? AND head_sha=? AND path=?",
-            (repo, head_sha, path),
-        ).fetchone()
+        row = self._run_read(
+            lambda c: c.execute(
+                "SELECT * FROM file_hashes WHERE repo=? AND head_sha=? AND path=?",
+                (repo, head_sha, path),
+            ).fetchone()
+        )
         return dict(row) if row is not None else None
 
     # --- Static scan cache ---
@@ -140,10 +149,12 @@ class SQLiteStore:
 
     def get_scan_result(self, cache_key: str) -> dict[str, Any] | None:
         now = self._clock()
-        row = self._conn.execute(
-            "SELECT result_json, expires_at FROM scan_results WHERE cache_key=?",
-            (cache_key,),
-        ).fetchone()
+        row = self._run_read(
+            lambda c: c.execute(
+                "SELECT result_json, expires_at FROM scan_results WHERE cache_key=?",
+                (cache_key,),
+            ).fetchone()
+        )
         if row is None or float(row["expires_at"]) <= now:
             return None
         loaded: dict[str, Any] = json.loads(str(row["result_json"]))
@@ -185,13 +196,15 @@ class SQLiteStore:
     def get_llm_findings(self, cache_key: str) -> list[dict[str, Any]] | None:
         """Return cached LLM findings only if validated, not dismissed, and within TTL."""
         now = self._clock()
-        row = self._conn.execute(
-            """
-            SELECT findings_json, validated, dismissed, expires_at
-            FROM llm_findings WHERE cache_key=?
-            """,
-            (cache_key,),
-        ).fetchone()
+        row = self._run_read(
+            lambda c: c.execute(
+                """
+                SELECT findings_json, validated, dismissed, expires_at
+                FROM llm_findings WHERE cache_key=?
+                """,
+                (cache_key,),
+            ).fetchone()
+        )
         if row is None:
             return None
         if not bool(row["validated"]) or bool(row["dismissed"]) or float(row["expires_at"]) <= now:
@@ -256,16 +269,18 @@ class SQLiteStore:
         backend: str,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            """
-            SELECT load_sec, prompt_tok_per_sec, gen_tok_per_sec, peak_rss_mib, recorded_at
-            FROM model_perf
-            WHERE model=? AND quant=? AND num_ctx=? AND num_thread=? AND backend=?
-            ORDER BY recorded_at DESC
-            LIMIT ?
-            """,
-            (model, quant, num_ctx, num_thread, backend, limit),
-        ).fetchall()
+        rows = self._run_read(
+            lambda c: c.execute(
+                """
+                SELECT load_sec, prompt_tok_per_sec, gen_tok_per_sec, peak_rss_mib, recorded_at
+                FROM model_perf
+                WHERE model=? AND quant=? AND num_ctx=? AND num_thread=? AND backend=?
+                ORDER BY recorded_at DESC
+                LIMIT ?
+                """,
+                (model, quant, num_ctx, num_thread, backend, limit),
+            ).fetchall()
+        )
         return [dict(r) for r in rows]
 
     # --- Runs, decisions, outcomes, metrics, published findings ---
@@ -367,10 +382,12 @@ class SQLiteStore:
         )
 
     def list_published_findings(self, *, repo: str, pr_number: int) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            "SELECT * FROM published_findings WHERE repo=? AND pr_number=?",
-            (repo, pr_number),
-        ).fetchall()
+        rows = self._run_read(
+            lambda c: c.execute(
+                "SELECT * FROM published_findings WHERE repo=? AND pr_number=?",
+                (repo, pr_number),
+            ).fetchall()
+        )
         return [dict(r) for r in rows]
 
     # --- Repo policies & docs (FTS5) ---
@@ -435,20 +452,24 @@ class SQLiteStore:
                 f'"{tok}"' for tok in query.replace('"', " ").split() if tok.strip()
             )
             if safe_terms:
-                rows = self._conn.execute(
-                    """
-                    SELECT d.doc_id, d.path, d.heading, d.content
-                    FROM repo_docs_fts f
-                    JOIN repo_docs d ON d.doc_id = f.doc_id
-                    WHERE f.repo=? AND repo_docs_fts MATCH ?
-                    ORDER BY bm25(repo_docs_fts)
-                    LIMIT ?
-                    """,
-                    (repo, safe_terms, limit),
-                ).fetchall()
+                rows = self._run_read(
+                    lambda c: c.execute(
+                        """
+                        SELECT d.doc_id, d.path, d.heading, d.content
+                        FROM repo_docs_fts f
+                        JOIN repo_docs d ON d.doc_id = f.doc_id
+                        WHERE f.repo=? AND repo_docs_fts MATCH ?
+                        ORDER BY bm25(repo_docs_fts)
+                        LIMIT ?
+                        """,
+                        (repo, safe_terms, limit),
+                    ).fetchall()
+                )
                 return [dict(r) for r in rows]
-        rows = self._conn.execute(
-            "SELECT doc_id, path, heading, content FROM repo_docs WHERE repo=? LIMIT ?",
-            (repo, limit),
-        ).fetchall()
+        rows = self._run_read(
+            lambda c: c.execute(
+                "SELECT doc_id, path, heading, content FROM repo_docs WHERE repo=? LIMIT ?",
+                (repo, limit),
+            ).fetchall()
+        )
         return [dict(r) for r in rows]

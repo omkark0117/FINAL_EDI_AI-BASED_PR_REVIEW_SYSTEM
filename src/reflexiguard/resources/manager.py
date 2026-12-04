@@ -119,6 +119,9 @@ class ResourceManager:
         self._cpu_high_since: float | None = None
         self._sampler_task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
+        if sampler is None:
+            # Prime psutil's non-blocking CPU delta baseline without affecting injected samplers.
+            psutil.cpu_percent(interval=None)
 
     def set_activity(
         self,

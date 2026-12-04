@@ -1,8 +1,8 @@
 # ReflexiGuard V2 — Project State
 
 ## Current Phase & Status
-- **Phase:** Phase 2.1 — Hardening Complete (awaiting Phase 2.1 push verification / `PROCEED PHASE 3`)
-- **Active Branch:** `v2/dev` (previous shipped SHA `f80db64`; `main` untouched at `68c62e8`)
+- **Phase:** Phase 3 — Static PR Review Pipeline & CLI Complete (awaiting user review & explicit approval before committing/pushing)
+- **Active Branch:** `v2/dev` (base commit `1602287`; `main` untouched at `68c62e8`)
 - **V1 Reference:** `C:\Users\DELL\ReflexiCode-Guard` untouched at `70e9db4` (read-only external reference per ADR-002)
 
 ## Completed
@@ -19,22 +19,30 @@
   - Closed unawaited pre-expired coroutines in `run_with_deadline` (`core/deadline.py`)
   - Primed `psutil.cpu_percent(interval=None)` baseline at `ResourceManager.__init__` only when `sampler is None`
   - Bounded `StructuredLogger.records` with `deque(maxlen=max_records)` (`max_records=1000` default) (`obs/logging.py`)
+- **Phase 3 (Deterministic A0/A1 Static Review Pipeline & CLI):**
+  - Masked `TokenAuth` & safe `GitHubAppAuth` stub (`github/auth.py`), async `GitHubClient` with ETag cache, `Link` pagination, `Retry-After`/rate-limit handling, bounded retries & shared `Deadline` (`github/client.py`), unified diff parser (`github/diff.py`), idempotent dry-run-by-default `ReviewPublisher` (`github/publisher.py`)
+  - Incremental PR classifier & traversal/symlink-hardened `SafeWorkdir` (`analysis/incremental.py`), extensible `tree-sitter-python` AST unit parser (`analysis/parsing.py`), SQLite-backed `SymbolIndex` (`analysis/symbols.py`)
+  - Bounded `shell=False` scanners with recursive `psutil` process-tree kills (`analysis/scanners/{__init__,ruff_scanner,bandit_scanner,secrets_scanner,radon_scanner,deps_scanner}.py`)
+  - Stable SHA-256 fingerprints, head-grounded finding validation with secret redaction, deterministic-first deduplication (`validation/{fingerprint,findings,dedupe}.py`)
+  - A0 cache-reuse / A1 parallel pipeline & `ReviewOrchestrator` (`core/{pipeline,orchestrator}.py`), thin `reflexiguard` Typer CLI (`adapters/cli.py`), and active `scripts/ship.py` Gate #9 A1 self-review (`docs/phase3_static_pipeline.md`)
 
 ## Environment Facts
 - OS: Windows 11 (`i5-1334U`, 10 cores / 12 threads, 15.69 GiB RAM)
-- Project `.venv`: Python `3.13.13` (`.\.venv\Scripts\python.exe`) with `reflexiguard[dev]`
+- Project `.venv`: Python `3.13.13` (`.\.venv\Scripts\python.exe`) with `reflexiguard[dev,scanners]`
 - Ollama: `0.40.19` (`qwen2.5-coder:3b`, `qwen2.5-coder:7b`)
 
 ## Known Issues & Open Decisions
-- Phase 2 commit & push to `origin/v2/dev` awaits explicit user approval after dry-run gate review.
+- Phase 3 implementation is local on `v2/dev` (uncommitted/unpushed pending user review and explicit commit/push approval).
+- Static dependency scanning supports pinned `requirements*.txt` (`--no-deps --disable-pip`); lockfiles/non-requirements manifests and unpinned specs report `PARTIAL`/`UNSUPPORTED`.
 
 ## Deterministic Repo Snapshot
 <!-- AUTO-GENERATED:START -->
-- **Branch / HEAD:** `v2/dev` @ `f80db64`
+- **Branch / HEAD:** `v2/dev` @ `1602287`
 - **ADRs Recorded:** 5
 - **Python Modules in `src/`:** 59
 - **Recent Commits:**
 ```text
+1602287 fix(phase2.1): harden sqlite concurrency and resource cleanup
 f80db64 feat(phase2): implement deadline, resource manager, scheduler, obs, and sqlite cache
 aa46fd1 feat(phase1): establish architecture, contracts, benchmark v0, and push gate
 68c62e8 Update README.md
@@ -43,14 +51,35 @@ aa46fd1 feat(phase1): establish architecture, contracts, benchmark v0, and push 
 - **Working Tree (`git status -sb`):**
 ```text
 ## v2/dev...origin/v2/dev
+ M docs/handoff/NEXT.md
  M docs/handoff/STATE.md
- M src/reflexiguard/cache/store.py
- M src/reflexiguard/core/deadline.py
- M src/reflexiguard/obs/logging.py
- M src/reflexiguard/resources/manager.py
- M tests/test_cache.py
- M tests/test_deadline.py
- M tests/test_obs.py
- M tests/test_resources.py
+ M scripts/ship.py
+ M src/reflexiguard/adapters/cli.py
+ M src/reflexiguard/analysis/incremental.py
+ M src/reflexiguard/analysis/parsing.py
+ M src/reflexiguard/analysis/scanners/__init__.py
+ M src/reflexiguard/analysis/scanners/bandit_scanner.py
+ M src/reflexiguard/analysis/scanners/deps_scanner.py
+ M src/reflexiguard/analysis/scanners/radon_scanner.py
+ M src/reflexiguard/analysis/scanners/ruff_scanner.py
+ M src/reflexiguard/analysis/scanners/secrets_scanner.py
+ M src/reflexiguard/analysis/symbols.py
+ M src/reflexiguard/core/orchestrator.py
+ M src/reflexiguard/core/pipeline.py
+ M src/reflexiguard/github/auth.py
+ M src/reflexiguard/github/client.py
+ M src/reflexiguard/github/diff.py
+ M src/reflexiguard/github/publisher.py
+ M src/reflexiguard/validation/dedupe.py
+ M src/reflexiguard/validation/findings.py
+ M src/reflexiguard/validation/fingerprint.py
+ M tests/test_scripts_phase1.py
+?? docs/phase3_static_pipeline.md
+?? tests/test_analysis.py
+?? tests/test_cli.py
+?? tests/test_github.py
+?? tests/test_orchestrator_a1.py
+?? tests/test_scanners.py
+?? tests/test_validation.py
 ```
 <!-- AUTO-GENERATED:END -->

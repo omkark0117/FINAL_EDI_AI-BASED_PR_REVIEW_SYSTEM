@@ -1,3 +1,516 @@
-"""ReviewOrchestrator placeholder (Phase 3)."""
+"""Single production ReviewOrchestrator for A0/A1 GitHub and local PR reviews."""
 
 from __future__ import annotations
+
+import time
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from reflexiguard.analysis.incremental import (
+    FileClassification,
+    SafeWorkdir,
+    classify_changed_files,
+    compute_content_sha256,
+    validate_relative_repo_path,
+)
+from reflexiguard.analysis.scanners import DeterministicScanner
+from reflexiguard.analysis.symbols import SymbolIndex
+from reflexiguard.cache.store import SQLiteStore
+from reflexiguard.config.settings import Settings
+from reflexiguard.core.deadline import Deadline
+from reflexiguard.core.errors import (
+    DeadlineExceededError,
+    GitHubAPIError,
+    ReflexiGuardError,
+    ValidationFailureError,
+)
+from reflexiguard.core.models import (
+    Arm,
+    ChangedFile,
+    FileChangeStatus,
+    PRContext,
+    ReviewResult,
+    ReviewStatus,
+    SkippedTask,
+    StageResult,
+)
+from reflexiguard.core.pipeline import StaticAnalysisPipeline
+from reflexiguard.github.client import GitHubClient
+from reflexiguard.github.diff import parse_unified_diff, summarize_file_patch
+from reflexiguard.github.publisher import PublishSummary, ReviewPublisher
+from reflexiguard.obs.logging import StructuredLogger
+from reflexiguard.obs.metrics import MetricsCollector
+from reflexiguard.obs.report import write_perf_report
+from reflexiguard.resources.manager import ResourceManager
+from reflexiguard.resources.scheduler import PriorityTaskScheduler
+
+
+def _status_from_gh_file(raw_status: str) -> FileChangeStatus:
+    mapping = {
+        "added": FileChangeStatus.ADDED,
+        "modified": FileChangeStatus.MODIFIED,
+        "removed": FileChangeStatus.DELETED,
+        "deleted": FileChangeStatus.DELETED,
+        "renamed": FileChangeStatus.RENAMED,
+        "unchanged": FileChangeStatus.UNCHANGED,
+    }
+    return mapping.get(raw_status.lower(), FileChangeStatus.MODIFIED)
+
+
+class ReviewOrchestrator:
+    """Coordinates PR ingestion, classification, static analysis, validation, and publishing."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        store: SQLiteStore | None = None,
+        resources: ResourceManager | None = None,
+        scheduler: PriorityTaskScheduler | None = None,
+        symbol_index: SymbolIndex | None = None,
+        scanners: Sequence[DeterministicScanner] | None = None,
+        logger: StructuredLogger | None = None,
+        log_dir: Path | None = None,
+        report_dir: Path | None = None,
+    ) -> None:
+        self._settings = settings or Settings()
+        self._store = store
+        self._resources = resources or ResourceManager()
+        self._scheduler = scheduler or PriorityTaskScheduler(
+            llm_slots=self._settings.resources.llm_slots,
+            max_queue_size=self._settings.resources.llm_queue_maxsize,
+        )
+        self._symbol_index = symbol_index
+        self._scanners = list(scanners) if scanners is not None else None
+        self._logger = logger
+        base_artifacts = self._settings.storage.db_path.parent
+        self._log_dir = log_dir or (base_artifacts / "logs")
+        self._report_dir = report_dir or (base_artifacts / "reports")
+        self.last_publish_summary: PublishSummary | None = None
+
+    def _new_logger(self, run_id: str, pr_label: str, head_sha: str) -> StructuredLogger:
+        if self._logger is not None:
+            return self._logger
+        log_path = self._log_dir / f"{run_id}.jsonl"
+        return StructuredLogger(log_path, run_id=run_id, pr=pr_label, head_sha=head_sha)
+
+    async def review_pull_request(
+        self,
+        *,
+        client: GitHubClient,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        arm: Arm = Arm.A1_STATIC,
+        dry_run: bool = True,
+        deadline: Deadline | None = None,
+        write_report: bool = False,
+    ) -> ReviewResult:
+        """Execute a full bounded A0/A1 review on a GitHub Pull Request."""
+        active_deadline = deadline or Deadline.from_arm(self._settings.timeouts, arm)
+        run_id = f"run_{uuid.uuid4().hex[:12]}"
+        started_wall = time.time()
+        started_mono = time.monotonic()
+        metrics = MetricsCollector(run_id)
+        pr_label = f"{owner}/{repo}#{pr_number}"
+        logger = self._new_logger(run_id, pr_label, "pending")
+
+        async def _execute() -> ReviewResult:
+            stage_results: list[StageResult] = []
+            partial_reasons: list[str] = []
+            skipped: list[SkippedTask] = []
+
+            fetch_start = time.monotonic()
+            pr_meta = await client.get_pull_request(
+                owner,
+                repo,
+                pr_number,
+                deadline=active_deadline,
+            )
+            head_sha = str((pr_meta.get("head") or {}).get("sha") or "HEAD")
+            base_sha = str((pr_meta.get("base") or {}).get("sha") or "BASE")
+            title = str(pr_meta.get("title") or "")
+            description = str(pr_meta.get("body") or "")
+            author = str((pr_meta.get("user") or {}).get("login") or "")
+
+            gh_files = await client.list_pull_request_files(
+                owner,
+                repo,
+                pr_number,
+                deadline=active_deadline,
+            )
+
+            changed_files: list[ChangedFile] = []
+            patches_by_path: dict[str, str] = {}
+            diff_bytes = 0
+            for item in gh_files:
+                filename = str(item.get("filename") or "")
+                prev = item.get("previous_filename")
+                patch_str = str(item.get("patch") or "")
+                diff_bytes += len(patch_str.encode("utf-8", errors="ignore"))
+                summary = summarize_file_patch(patch_str)
+                status = _status_from_gh_file(str(item.get("status") or "modified"))
+                patches_by_path[filename] = patch_str
+                changed_files.append(
+                    ChangedFile(
+                        path=filename,
+                        previous_path=str(prev) if prev else None,
+                        status=status,
+                        bytes_size=int(item.get("changes") or 0) * 80
+                        if item.get("bytes_size") is None
+                        else int(item.get("bytes_size") or 0),
+                        added_lines=summary.added_lines,
+                        deleted_lines=summary.deleted_lines,
+                    )
+                )
+
+            if diff_bytes > self._settings.budget.max_diff_bytes:
+                partial_reasons.append("diff_bytes_budget_exceeded")
+
+            stage_results.append(
+                StageResult(
+                    name="github_fetch",
+                    arm=arm,
+                    status=ReviewStatus.COMPLETE,
+                    duration_sec=max(0.0, time.monotonic() - fetch_start),
+                )
+            )
+
+            classifications = classify_changed_files(changed_files, budget=self._settings.budget)
+            pr_ctx = PRContext(
+                owner=owner,
+                repo=repo,
+                pr_number=pr_number,
+                title=title,
+                description=description,
+                author=author,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                files=tuple(c.file for c in classifications),
+                diff_bytes=diff_bytes,
+            )
+
+            file_bytes_by_path: dict[str, bytes] = {}
+            with SafeWorkdir() as workdir:
+                for entry in classifications:
+                    if entry.skip_reason is not None:
+                        continue
+                    try:
+                        active_deadline.check("fetch_pr_file_content")
+                        raw = await client.get_file_content(
+                            owner,
+                            repo,
+                            entry.file.path,
+                            head_sha,
+                            deadline=active_deadline,
+                            max_bytes=self._settings.budget.max_bytes_per_file,
+                        )
+                    except GitHubAPIError as exc:
+                        partial_reasons.append(f"file_fetch_failed:{entry.file.path}:{exc.code}")
+                        skipped.append(
+                            SkippedTask(
+                                task=f"file:{entry.file.path}",
+                                reason=exc.code or "fetch_failed",
+                            )
+                        )
+                        continue
+                    except DeadlineExceededError:
+                        partial_reasons.append("deadline_exceeded_during_file_fetch")
+                        skipped.append(
+                            SkippedTask(
+                                task=f"file:{entry.file.path}",
+                                reason="deadline_exceeded",
+                            )
+                        )
+                        break
+
+                    if raw is not None:
+                        workdir.write_file(entry.file.path, raw)
+                        file_bytes_by_path[entry.file.path] = raw
+
+                result = await self._run_pipeline_and_finalize(
+                    run_id=run_id,
+                    pr_ctx=pr_ctx,
+                    workdir=workdir.root,
+                    classifications=classifications,
+                    file_bytes_by_path=file_bytes_by_path,
+                    patches_by_path=patches_by_path,
+                    prior_stages=stage_results,
+                    prior_partial_reasons=partial_reasons,
+                    prior_skipped=skipped,
+                    arm=arm,
+                    deadline=active_deadline,
+                    client=client,
+                    dry_run=dry_run,
+                    metrics=metrics,
+                    logger=logger,
+                    started_wall=started_wall,
+                    started_mono=started_mono,
+                    write_report=write_report,
+                )
+            return result
+
+        singleflight_key = f"review:{owner}/{repo}#{pr_number}:{arm.value}"
+        return await self._scheduler.run_singleflight(singleflight_key, _execute)
+
+    async def review_local_diff(
+        self,
+        *,
+        repo_root: Path,
+        diff_text: str,
+        owner: str = "local",
+        repo: str = "self-review",
+        pr_number: int = 1,
+        base_sha: str = "HEAD",
+        head_sha: str = "working-tree",
+        arm: Arm = Arm.A1_STATIC,
+        deadline: Deadline | None = None,
+        write_report: bool = False,
+    ) -> ReviewResult:
+        """Run a deterministic local dry-run review over a git unified diff safely."""
+        active_deadline = deadline or Deadline.from_arm(self._settings.timeouts, arm)
+        run_id = f"self_{uuid.uuid4().hex[:12]}"
+        started_wall = time.time()
+        started_mono = time.monotonic()
+        metrics = MetricsCollector(run_id)
+        logger = self._new_logger(run_id, f"{owner}/{repo}#{pr_number}", head_sha)
+
+        parsed = parse_unified_diff(diff_text)
+        partial_reasons: list[str] = list(parsed.warnings)
+        if parsed.truncated:
+            partial_reasons.append("diff_truncated")
+
+        changed_files: list[ChangedFile] = []
+        patches_by_path: dict[str, str] = {}
+        resolved_root = repo_root.resolve()
+
+        for item in parsed.files:
+            patches_by_path[item.path] = item.patch_text
+            size = 0
+            chash: str | None = None
+            try:
+                safe_rel = validate_relative_repo_path(item.path)
+                target = (resolved_root / safe_rel).resolve()
+                if (
+                    target.is_relative_to(resolved_root)
+                    and target.is_file()
+                    and not target.is_symlink()
+                ):
+                    raw = target.read_bytes()
+                    size = len(raw)
+                    chash = compute_content_sha256(raw)
+            except ValidationFailureError:
+                pass
+            changed_files.append(item.to_changed_file(bytes_size=size, content_sha256=chash))
+
+        classifications = classify_changed_files(changed_files, budget=self._settings.budget)
+        pr_ctx = PRContext(
+            owner=owner,
+            repo=repo,
+            pr_number=pr_number,
+            title="Local self-review",
+            base_sha=base_sha,
+            head_sha=head_sha,
+            files=tuple(c.file for c in classifications),
+            diff_bytes=len(diff_text.encode("utf-8", errors="ignore")),
+        )
+
+        active_paths = [c.file.path for c in classifications if c.skip_reason is None]
+        file_bytes_by_path: dict[str, bytes] = {}
+        skipped: list[SkippedTask] = []
+
+        with SafeWorkdir() as workdir:
+            try:
+                copied = workdir.materialize_from_local(
+                    resolved_root,
+                    active_paths,
+                    max_bytes=self._settings.budget.max_bytes_per_file,
+                )
+            except ValidationFailureError as exc:
+                partial_reasons.append(f"unsafe_local_path:{exc.code}")
+                copied = {}
+
+            for rel, mat_path in copied.items():
+                file_bytes_by_path[rel] = mat_path.read_bytes()
+
+            return await self._run_pipeline_and_finalize(
+                run_id=run_id,
+                pr_ctx=pr_ctx,
+                workdir=workdir.root,
+                classifications=classifications,
+                file_bytes_by_path=file_bytes_by_path,
+                patches_by_path=patches_by_path,
+                prior_stages=[],
+                prior_partial_reasons=partial_reasons,
+                prior_skipped=skipped,
+                arm=arm,
+                deadline=active_deadline,
+                client=None,
+                dry_run=True,
+                metrics=metrics,
+                logger=logger,
+                started_wall=started_wall,
+                started_mono=started_mono,
+                write_report=write_report,
+            )
+
+    async def _run_pipeline_and_finalize(
+        self,
+        *,
+        run_id: str,
+        pr_ctx: PRContext,
+        workdir: Path,
+        classifications: list[FileClassification],
+        file_bytes_by_path: dict[str, bytes],
+        patches_by_path: dict[str, str],
+        prior_stages: list[StageResult],
+        prior_partial_reasons: list[str],
+        prior_skipped: list[SkippedTask],
+        arm: Arm,
+        deadline: Deadline,
+        client: GitHubClient | None,
+        dry_run: bool,
+        metrics: MetricsCollector,
+        logger: StructuredLogger,
+        started_wall: float,
+        started_mono: float,
+        write_report: bool,
+    ) -> ReviewResult:
+        pipeline = StaticAnalysisPipeline(
+            settings=self._settings,
+            store=self._store,
+            resources=self._resources,
+            symbol_index=self._symbol_index,
+            scanners=self._scanners,
+        )
+        repo_slug = f"{pr_ctx.owner}/{pr_ctx.repo}"
+        partial_reasons = list(prior_partial_reasons)
+        stages = list(prior_stages)
+        skipped = list(prior_skipped)
+
+        try:
+            output = await pipeline.run(
+                repo_slug=repo_slug,
+                head_sha=pr_ctx.head_sha,
+                workdir=workdir,
+                classifications=classifications,
+                file_bytes_by_path=file_bytes_by_path,
+                patches_by_path=patches_by_path,
+                arm=arm,
+                deadline=deadline,
+            )
+        except ReflexiGuardError as exc:
+            total_sec = max(0.0, time.monotonic() - started_mono)
+            logger.log("ERROR", "review_failed", error=str(exc), code=exc.code)
+            return ReviewResult(
+                run_id=run_id,
+                pr=pr_ctx,
+                status=ReviewStatus.FAILED,
+                partial_reasons=(*partial_reasons, f"{type(exc).__name__}: {exc}"),
+                stages=tuple(stages),
+                skipped=tuple(skipped),
+                timings={"total_review_sec": total_sec},
+            )
+
+        stages.extend(output.stage_results)
+        skipped.extend(output.skipped_tasks)
+        partial_reasons.extend(output.partial_reasons)
+
+        metrics.increment("cache_hits", output.cache_hits)
+        metrics.increment("cache_misses", output.cache_misses)
+
+        overall_status = ReviewStatus.PARTIAL if partial_reasons else ReviewStatus.COMPLETE
+        preliminary = ReviewResult(
+            run_id=run_id,
+            pr=pr_ctx,
+            status=overall_status,
+            partial_reasons=tuple(partial_reasons),
+            stages=tuple(stages),
+            findings=output.deduped_findings,
+            skipped=tuple(skipped),
+            dropped_findings=output.validated.dropped_count,
+            timings={"total_review_sec": max(0.0, time.monotonic() - started_mono)},
+        )
+
+        pub_start = time.monotonic()
+        publisher = ReviewPublisher(client=client, store=self._store, dry_run=dry_run)
+        pub_summary = await publisher.publish(
+            preliminary,
+            inline_candidates=output.inline_candidates,
+            deadline=deadline,
+        )
+        self.last_publish_summary = pub_summary
+        stages.append(
+            StageResult(
+                name="publish",
+                arm=arm,
+                status=ReviewStatus.COMPLETE,
+                duration_sec=max(0.0, time.monotonic() - pub_start),
+            )
+        )
+
+        total_sec = max(0.0, time.monotonic() - started_mono)
+        metrics.record_timing("total_review_sec", total_sec)
+        sample = self._resources.sample_once()
+        metrics.set_gauge("available_ram_min_gib", sample.available_ram_gib)
+
+        final_result = preliminary.model_copy(
+            update={
+                "stages": tuple(stages),
+                "timings": {
+                    "total_review_sec": round(total_sec, 4),
+                    "cache_hits": float(output.cache_hits),
+                    "cache_misses": float(output.cache_misses),
+                },
+            }
+        )
+
+        logger.log(
+            "INFO",
+            "review_completed",
+            status=final_result.status.value,
+            findings=len(final_result.findings),
+            dropped=final_result.dropped_findings,
+            dry_run=pub_summary.dry_run,
+            published_inline=pub_summary.published_inline,
+            skipped_duplicate=pub_summary.skipped_duplicate,
+        )
+
+        if self._store is not None:
+            self._store.record_run(
+                run_id=run_id,
+                repo=repo_slug,
+                pr_number=pr_ctx.pr_number,
+                head_sha=pr_ctx.head_sha,
+                status=final_result.status.value,
+                summary_payload={
+                    "findings": len(final_result.findings),
+                    "dropped": final_result.dropped_findings,
+                    "arm": arm.value,
+                    "partial_reasons": list(final_result.partial_reasons),
+                },
+                started_at=started_wall,
+                finished_at=time.time(),
+            )
+            self._store.record_metric(
+                run_id=run_id,
+                metric_name="total_review_sec",
+                metric_value=total_sec,
+            )
+
+        if write_report:
+            snap: dict[str, Any] = metrics.snapshot()
+            write_perf_report(
+                self._report_dir,
+                run_id,
+                pr=f"{repo_slug}#{pr_ctx.pr_number}",
+                head_sha=pr_ctx.head_sha,
+                status=final_result.status.value,
+                metrics_snapshot=snap,
+                resource_summary=self._resources.summary(),
+                decisions=[],
+            )
+
+        return final_result

@@ -44,3 +44,26 @@ def test_tracked_pre_push_hook_matches_installed_and_installs(tmp_path: Path) ->
     copied = install_hooks.install_hooks(repo_root=fake_repo)
     assert len(copied) == 1
     assert copied[0].read_text(encoding="utf-8") == tracked.read_text(encoding="utf-8")
+
+
+@pytest.mark.unit
+def test_ship_gate9_self_review_parses_findings(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fake_ok(cmd: list[str]) -> tuple[int, str]:
+        return 0, '{"status": "COMPLETE", "findings": []}'
+
+    monkeypatch.setattr(ship, "_run_cmd", _fake_ok)
+    ok = ship.check_self_review_a1()
+    assert ok.passed
+
+    def _fake_high(cmd: list[str]) -> tuple[int, str]:
+        return (
+            1,
+            '{"status": "COMPLETE", "findings": [{"severity": "high", '
+            '"file": "src/a.py", "line_start": 4, "rule_id": "BANDIT:B307", '
+            '"evidence": "eval(x)", "message": "Avoid eval"}]}',
+        )
+
+    monkeypatch.setattr(ship, "_run_cmd", _fake_high)
+    fail = ship.check_self_review_a1()
+    assert not fail.passed
+    assert "BANDIT:B307" in fail.detail

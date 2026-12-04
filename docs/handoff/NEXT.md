@@ -1,16 +1,12 @@
-# ReflexiGuard V2 — Next Actions
+# ReflexiGuard V2 — Next Steps (Phase 4 Entry)
 
-## Immediate Pre-Commit Gate (Before Phase 3)
-1. **Approve Phase 2 Commit & Push (`v2/dev`):**
-   - Run `.\.venv\Scripts\python.exe scripts/ship.py --confirm-commit --confirm-push -m "feat(phase2): implement deadline, resource manager, scheduler, obs, and sqlite cache"` upon user approval.
+Phase 3 (deterministic A0/A1 static PR review pipeline and CLI) is implemented.
 
-## Phase 3 — Walking Skeleton: Static-Only End to End (Arm A1)
-1. **GitHub Auth, Client, Diff & Publisher (`github/`):**
-   - Implement `GitHubAuth` (PAT dev / GitHub App interface), async `GitHubClient` (ETag, rate limits, `Link` pagination), unified diff parser, and fingerprint-idempotent `ReviewPublisher`.
-   - **Acceptance:** Mocked `respx`/recorded-fixture integration tests verify pagination, ETag 304 handling, and zero duplicate comments on retry.
-2. **Incremental Classifier, Tree-sitter Units & Parallel Scanners (`analysis/`):**
-   - Implement file classification (added/modified/deleted/renamed/generated/binary), safe temp materialization (no PR code execution), tree-sitter hunk-to-function mapping, and parallel scanners (Ruff, Bandit, detect-secrets, Radon, pip-audit/OSV) with `psutil` tree kill on timeout.
-   - **Acceptance:** Unit/integration tests cover CRLF/Unicode paths, renames, binary/generated skips, and orphan-free scanner timeout cleanup.
-3. **Validation, Fingerprints & CLI End-to-End (`validation/`, `core/`, `adapters/cli.py`):**
-   - Implement finding validation, deterministic-first deduplication, stable SHA-256 fingerprints (`>=90%` coverage on `fingerprint`, `validation`), `ReviewOrchestrator` / pipeline for arm A1, and `reflexiguard review owner/repo#N`.
-   - **Acceptance:** End-to-end test reviews a real PR (or recorded fixture + real smoke), second run hits cache, deadlines enforced, and `ship.py` self-review A1 passes.
+## Phase 4 — Local Ollama Inference Engine (Arms A2 / A3)
+
+1. Implement streaming `OllamaClient` under `src/reflexiguard/llm/` using `httpx.AsyncClient` with:
+   - `connect` (`5 s`), `load_budget` (`15 s`), `ttft_max` (`135 s`), inter-token `stall` (`20 s`), and per-call hard cap (`210 s`).
+   - Immediate stream abort (`aclose`) and cancellation cleanup on deadline expiry or stall.
+2. Implement strict JSON-schema structured prompting and response parsing (`qwen2.5-coder:3b` Q4_K_M default, `num_ctx=4096`, `num_thread=8`, `temperature=0.0`, `seed=42`, `keep_alive=10m`, single LLM slot).
+3. Wire Arms `A2_LIGHT` and `A3_DEEP` into `ReviewOrchestrator` with `ResourceManager` (`ram_low_gib=1.50`, `ram_critical_gib=0.95`, `llm_admission_headroom_gib=0.50`) and `PriorityTaskScheduler`.
+4. Add unit/mocked integration tests (`respx` NDJSON stream simulation for slow load, mid-stream stall, malformed JSON, OOM pressure) plus an opt-in `@pytest.mark.real_model` smoke test against local Ollama.

@@ -121,28 +121,28 @@ def check_pytest_and_coverage() -> tuple[GateResult, GateResult]:
     return pytest_gate, cov_gate
 
 
-def check_secrets_and_files() -> tuple[GateResult, GateResult]:
-    large_or_bin: list[str] = []
-    secret_hits: list[str] = []
-
+def _list_repo_candidate_paths() -> list[Path]:
     code_ls, out_ls = _run_cmd(["git", "ls-files", "--cached", "--others", "--exclude-standard"])
     if code_ls == 0 and out_ls.strip():
-        candidate_paths = [REPO_ROOT / line.strip() for line in out_ls.splitlines() if line.strip()]
-    else:
-        ignored_dirs = {
-            ".git",
-            ".venv",
-            "__pycache__",
-            ".pytest_cache",
-            ".mypy_cache",
-            ".ruff_cache",
-        }
-        candidate_paths = [
-            p
-            for p in REPO_ROOT.rglob("*")
-            if p.is_file() and not any(part in ignored_dirs for part in p.parts)
-        ]
+        return [REPO_ROOT / line.strip() for line in out_ls.splitlines() if line.strip()]
+    ignored_dirs = {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+    return [
+        p
+        for p in REPO_ROOT.rglob("*")
+        if p.is_file() and not any(part in ignored_dirs for part in p.parts)
+    ]
 
+
+def _scan_files_and_regex(candidate_paths: list[Path]) -> tuple[list[str], list[str]]:
+    large_or_bin: list[str] = []
+    secret_hits: list[str] = []
     for path in candidate_paths:
         if not path.is_file():
             continue
@@ -161,64 +161,66 @@ def check_secrets_and_files() -> tuple[GateResult, GateResult]:
         for pat in SECRET_PATTERNS:
             if pat.search(text):
                 secret_hits.append(f"{rel} matched {pat.pattern}")
+    return large_or_bin, secret_hits
 
-    ds_exe = _resolve_tool("detect-secrets")
+
+def _run_detect_secrets_gate(secret_hits: list[str]) -> GateResult:
     if secret_hits:
-        sec_gate = GateResult("7. Secret scan", False, "; ".join(secret_hits))
-    elif ds_exe is None:
-        sec_gate = GateResult(
+        return GateResult("7. Secret scan", False, "; ".join(secret_hits))
+    ds_exe = _resolve_tool("detect-secrets")
+    if ds_exe is None:
+        return GateResult(
             "7. Secret scan",
             False,
             "Regex scan clean, but 'detect-secrets' CLI is not installed.",
         )
-    elif not SECRETS_BASELINE.is_file():
-        sec_gate = GateResult(
+    if not SECRETS_BASELINE.is_file():
+        return GateResult(
             "7. Secret scan",
             False,
             f"Missing audited secrets baseline: {SECRETS_BASELINE.name}",
         )
-    else:
-        excl = (
-            r"(\.venv|\.git|\.mypy_cache|\.pytest_cache|\.ruff_cache|"
-            r"__pycache__|reports[/\\]ship_failure\.md|\.secrets\.baseline)"
-        )
-        code, out = _run_cmd([ds_exe, "scan", "--all-files", "--exclude-files", excl])
-        if code != 0:
-            sec_gate = GateResult("7. Secret scan", False, out[:400])
-        else:
-            try:
-                ds_results = json.loads(out).get("results", {})
-                base_results = json.loads(SECRETS_BASELINE.read_text(encoding="utf-8")).get(
-                    "results", {}
-                )
-            except json.JSONDecodeError as exc:
-                sec_gate = GateResult("7. Secret scan", False, f"Invalid secrets JSON: {exc}")
-            else:
-                baseline_pairs = {
-                    (fname.replace("\\", "/"), item.get("hashed_secret"))
-                    for fname, items in base_results.items()
-                    for item in items
-                }
-                unbaselined: list[str] = []
-                for fname, items in ds_results.items():
-                    norm = fname.replace("\\", "/")
-                    for item in items:
-                        if (norm, item.get("hashed_secret")) not in baseline_pairs:
-                            unbaselined.append(f"{norm}:{item.get('line_number')}")
-                if unbaselined:
-                    joined = ", ".join(sorted(unbaselined))
-                    sec_gate = GateResult(
-                        "7. Secret scan",
-                        False,
-                        f"Unbaselined detect-secrets hits: {joined}",
-                    )
-                else:
-                    sec_gate = GateResult(
-                        "7. Secret scan",
-                        True,
-                        "detect-secrets + regex scan passed (0 unbaselined hits)",
-                    )
+    excl = (
+        r"(\.venv|\.git|\.mypy_cache|\.pytest_cache|\.ruff_cache|"
+        r"__pycache__|reports[/\\]ship_failure\.md|\.secrets\.baseline)"
+    )
+    code, out = _run_cmd([ds_exe, "scan", "--all-files", "--exclude-files", excl])
+    if code != 0:
+        return GateResult("7. Secret scan", False, out[:400])
+    try:
+        ds_results = json.loads(out).get("results", {})
+        base_results = json.loads(SECRETS_BASELINE.read_text(encoding="utf-8")).get("results", {})
+    except json.JSONDecodeError as exc:
+        return GateResult("7. Secret scan", False, f"Invalid secrets JSON: {exc}")
 
+    baseline_pairs = {
+        (fname.replace("\\", "/"), item.get("hashed_secret"))
+        for fname, items in base_results.items()
+        for item in items
+    }
+    unbaselined = sorted(
+        f"{fname.replace(chr(92), '/')}:{item.get('line_number')}"
+        for fname, items in ds_results.items()
+        for item in items
+        if (fname.replace("\\", "/"), item.get("hashed_secret")) not in baseline_pairs
+    )
+    if unbaselined:
+        return GateResult(
+            "7. Secret scan",
+            False,
+            f"Unbaselined detect-secrets hits: {', '.join(unbaselined)}",
+        )
+    return GateResult(
+        "7. Secret scan",
+        True,
+        "detect-secrets + regex scan passed (0 unbaselined hits)",
+    )
+
+
+def check_secrets_and_files() -> tuple[GateResult, GateResult]:
+    candidate_paths = _list_repo_candidate_paths()
+    large_or_bin, secret_hits = _scan_files_and_regex(candidate_paths)
+    sec_gate = _run_detect_secrets_gate(secret_hits)
     file_gate = GateResult(
         "11. File-size & binary check",
         len(large_or_bin) == 0,
@@ -233,6 +235,44 @@ def check_pip_audit() -> GateResult:
         return GateResult("8. pip-audit", False, "Required tool 'pip-audit' is not installed.")
     code, out = _run_cmd([pa_exe, "--progress-spinner=off"])
     return GateResult("8. pip-audit", code == 0, out[:600])
+
+
+def check_self_review_a1() -> GateResult:
+    """Run deterministic Arm A1 dry-run self-review over pending repo diff."""
+    code, out = _run_cmd(
+        [
+            sys.executable,
+            "-m",
+            "reflexiguard.adapters.cli",
+            "self-review",
+            "--repo-root",
+            str(REPO_ROOT),
+            "--arm",
+            "A1",
+            "--fail-on-high",
+            "--json",
+        ]
+    )
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError:
+        return GateResult("9. Self-review A1", code == 0, out[:600] or "No JSON output.")
+
+    findings = payload.get("findings") or []
+    high_crit = [f for f in findings if str(f.get("severity", "")).lower() in ("high", "critical")]
+    if code == 0 and not high_crit:
+        return GateResult(
+            "9. Self-review A1",
+            True,
+            f"status={payload.get('status')} findings={len(findings)} (0 HIGH/CRITICAL).",
+        )
+    summary_lines = [
+        f"[{str(f.get('severity', '')).upper()}] {f.get('file')}:{f.get('line_start')} "
+        f"{f.get('rule_id')} evidence={f.get('evidence')!r} — {f.get('message')}"
+        for f in high_crit[:5]
+    ]
+    detail = "; ".join(summary_lines) if summary_lines else out[:600]
+    return GateResult("9. Self-review A1", False, detail)
 
 
 def check_benchmark_smoke() -> GateResult:
@@ -292,7 +332,7 @@ def run_all_gates(commit_message: str | None, *, phase: int = 1) -> list[GateRes
     results.append(sec_gate)
     results.append(check_pip_audit())
     if phase >= 3:
-        results.append(GateResult("9. Self-review A1", False, "Self-review CLI wired in Phase 3."))
+        results.append(check_self_review_a1())
     else:
         results.append(GateResult("9. Self-review A1", True, "Exempt before Phase 3 (per §8.9)."))
     results.append(check_benchmark_smoke())

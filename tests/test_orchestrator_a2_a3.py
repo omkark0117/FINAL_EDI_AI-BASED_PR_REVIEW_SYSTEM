@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from pathlib import Path
@@ -15,12 +16,15 @@ from reflexiguard.analysis.scanners.bandit_scanner import BanditScanner
 from reflexiguard.analysis.scanners.ruff_scanner import RuffScanner
 from reflexiguard.cache.store import SQLiteStore
 from reflexiguard.config.settings import LLMSettings, ResourceSettings, Settings, StorageSettings
+from reflexiguard.config.timeouts import TimeoutProfile
+from reflexiguard.core.deadline import Deadline
 from reflexiguard.core.models import Arm, FindingSource, ReviewStatus
 from reflexiguard.core.orchestrator import ReviewOrchestrator
 from reflexiguard.github.auth import TokenAuth
 from reflexiguard.github.client import GitHubClient
 from reflexiguard.llm.ollama import OllamaProvider
 from reflexiguard.resources.manager import ResourceManager, SystemSample
+from reflexiguard.resources.scheduler import PriorityTaskScheduler, TaskPriority
 from reflexiguard.retrieval import index_markdown_files
 
 
@@ -450,49 +454,70 @@ async def test_orchestrator_a2_preserves_static_findings_when_ollama_unavailable
     assert any(s.task.startswith("llm:") for s in res.skipped)
 
 
+def _twelve_unit_files() -> list[tuple[str, str, bytes]]:
+    auth_lines = [
+        "def verify_token(tok: str) -> bool:\n    return tok.startswith('ok')\n",
+        "def sign_cookie(val: str) -> str:\n    return val.strip()\n",
+    ]
+    auth_src = "".join(auth_lines).encode("utf-8")
+    auth_patch = f"@@ -0,0 +1,{len(auth_src.splitlines())} @@\n" + "".join(
+        f"+{ln}\n" for ln in auth_src.decode("utf-8").splitlines()
+    )
+    util_lines = [f"def util_{i}(x: int) -> int:\n    return x + {i}\n" for i in range(10)]
+    util_src = "".join(util_lines).encode("utf-8")
+    util_patch = f"@@ -0,0 +1,{len(util_src.splitlines())} @@\n" + "".join(
+        f"+{ln}\n" for ln in util_src.decode("utf-8").splitlines()
+    )
+    return [
+        ("app/auth_guard.py", auth_patch, auth_src),
+        ("app/helpers.py", util_patch, util_src),
+    ]
+
+
 @pytest.mark.asyncio
-async def test_orchestrator_a2_bounded_queue_skips_overflow_units(tmp_path: Path) -> None:
-    db_path = tmp_path / "rg_q.db"
+async def test_orchestrator_a2_bounded_producer_consumer_processes_all_12_units_with_cap_4(
+    tmp_path: Path,
+) -> None:
+    """Bounded producer-consumer executes all 12 units with queue maxsize=4 in priority order."""
+    db_path = tmp_path / "rg_q12.db"
     settings = Settings(
         storage=StorageSettings(db_path=db_path),
-        resources=ResourceSettings(llm_queue_maxsize=2),
+        resources=ResourceSettings(llm_queue_maxsize=4, llm_slots=1),
     )
-    three_fns = (
-        b"def fn_one(a: int) -> int:\n    return a + 1\n\n"
-        b"def fn_two(b: int) -> int:\n    return b + 2\n\n"
-        b"def fn_three(c: int) -> int:\n    return c + 3\n"
-    )
-    patch = (
-        "@@ -0,0 +1,8 @@\n"
-        "+def fn_one(a: int) -> int:\n+    return a + 1\n+\n"
-        "+def fn_two(b: int) -> int:\n+    return b + 2\n+\n"
-        "+def fn_three(c: int) -> int:\n+    return c + 3\n"
-    )
-
-    chat_calls = 0
+    files_payload = _twelve_unit_files()
+    seen_prompts: list[str] = []
 
     def ok_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal chat_calls
         if request.url.path == "/api/tags":
             return httpx.Response(200, json={"models": [{"name": "qwen2.5-coder:3b"}]})
         if request.url.path == "/api/ps":
             return httpx.Response(200, json={"models": []})
         if request.url.path == "/api/chat":
-            chat_calls += 1
+            body = json.loads(request.content.decode("utf-8"))
+            seen_prompts.append(str(body["messages"][1]["content"]))
             frame = json.dumps({"message": {"content": '{"findings": []}'}, "done": True})
             return httpx.Response(200, content=(frame + "\n").encode("utf-8"))
         return httpx.Response(404)
 
-    auth = TokenAuth("tok_" + "queue_token")
+    sched = PriorityTaskScheduler(llm_slots=1, max_queue_size=4)
+    rm = _HealthyHostResourceManager(settings.resources)
+    auth = TokenAuth("tok_" + "queue12_token")
     with (
         SQLiteStore(db_path) as store,
         respx.mock(base_url="https://api.github.com") as gh_mock,
     ):
-        _setup_github_mock(gh_mock, files_payload=[("app/multi.py", patch, three_fns)])
-        provider = OllamaProvider(transport=httpx.MockTransport(ok_handler))
+        _setup_github_mock(gh_mock, files_payload=files_payload)
+        provider = OllamaProvider(
+            settings=settings.llm,
+            resources=rm,
+            scheduler=sched,
+            transport=httpx.MockTransport(ok_handler),
+        )
         orch = ReviewOrchestrator(
             settings=settings,
             store=store,
+            resources=rm,
+            scheduler=sched,
             scanners=[RuffScanner()],
             llm_provider=provider,
         )
@@ -509,10 +534,282 @@ async def test_orchestrator_a2_bounded_queue_skips_overflow_units(tmp_path: Path
         finally:
             await provider.aclose()
 
-    assert chat_calls == 2
-    assert res.status == ReviewStatus.PARTIAL
-    assert any("Queue limit" in r for r in res.partial_reasons)
-    assert any("llm:" in s.task for s in res.skipped)
+    assert res.status == ReviewStatus.COMPLETE
+    assert res.skipped == ()
+    assert res.partial_reasons == ()
+    assert len(seen_prompts) == 12
+    assert sched.peak_queue_depth() <= 4
+    assert sched.queue_depth() == 0
+    # Security-sensitive path (HARD_RULE) runs strictly before app/helpers.py units
+    assert "app/auth_guard.py" in seen_prompts[0]
+    assert "app/auth_guard.py" in seen_prompts[1]
+    assert all(any(f"def util_{i}(" in p for p in seen_prompts[2:]) for i in range(10))
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_a2_shared_queue_saturation_and_cancellation(tmp_path: Path) -> None:
+    """Saturated external queue triggers bounded backpressure; cancellation cleans owner tasks."""
+    files_payload = _twelve_unit_files()
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "qwen2.5-coder:3b"}]})
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        if request.url.path == "/api/chat":
+            frame = json.dumps({"message": {"content": '{"findings": []}'}, "done": True})
+            return httpx.Response(200, content=(frame + "\n").encode("utf-8"))
+        return httpx.Response(404)
+
+    # (a) Shared queue permanently occupied by external owner -> backpressure PARTIAL without crash
+    sat_sched = PriorityTaskScheduler(llm_slots=1, max_queue_size=2)
+    sat_sched.enqueue("ext-1", priority=TaskPriority.NORMAL, est_cost_sec=5.0, owner="external")
+    sat_sched.enqueue("ext-2", priority=TaskPriority.NORMAL, est_cost_sec=5.0, owner="external")
+    sat_settings = Settings(
+        storage=StorageSettings(db_path=tmp_path / "sat.db"),
+        resources=ResourceSettings(llm_queue_maxsize=2),
+        timeouts=TimeoutProfile(
+            review_deadline_a1_sec=0.4,
+            review_deadline_a2_sec=0.4,
+            review_deadline_a3_sec=0.4,
+        ),
+    )
+    rm = _HealthyHostResourceManager(sat_settings.resources)
+    with (
+        SQLiteStore(sat_settings.storage.db_path) as store,
+        respx.mock(base_url="https://api.github.com") as gh_mock,
+    ):
+        _setup_github_mock(gh_mock, files_payload=files_payload)
+        provider = OllamaProvider(
+            settings=sat_settings.llm,
+            resources=rm,
+            scheduler=sat_sched,
+            transport=httpx.MockTransport(ok_handler),
+        )
+        orch = ReviewOrchestrator(
+            settings=sat_settings,
+            store=store,
+            resources=rm,
+            scheduler=sat_sched,
+            scanners=[RuffScanner()],
+            llm_provider=provider,
+        )
+        try:
+            async with GitHubClient(TokenAuth("tok_sat")) as client:
+                res_sat = await orch.review_pull_request(
+                    client=client,
+                    owner="octo",
+                    repo="demo",
+                    pr_number=21,
+                    arm=Arm.A2_LIGHT,
+                    dry_run=True,
+                )
+        finally:
+            await provider.aclose()
+
+    assert res_sat.status == ReviewStatus.PARTIAL
+    assert len(res_sat.skipped) == 12
+    assert sat_sched.count_owner("external") == 2
+
+    # (b) Outer task cancellation cleans up producer & queued owner tasks
+    async def _slow_chat_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "qwen2.5-coder:3b"}]})
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        if request.url.path == "/api/chat":
+            await asyncio.sleep(5.0)
+            frame = json.dumps({"message": {"content": '{"findings": []}'}, "done": True})
+            return httpx.Response(200, content=(frame + "\n").encode("utf-8"))
+        return httpx.Response(404)
+
+    cancel_sched = PriorityTaskScheduler(llm_slots=1, max_queue_size=4)
+    cancel_settings = Settings(
+        storage=StorageSettings(db_path=tmp_path / "cancel.db"),
+        resources=ResourceSettings(llm_queue_maxsize=4),
+    )
+    with (
+        SQLiteStore(cancel_settings.storage.db_path) as store2,
+        respx.mock(base_url="https://api.github.com") as gh_mock2,
+    ):
+        _setup_github_mock(gh_mock2, files_payload=files_payload)
+        provider2 = OllamaProvider(
+            settings=cancel_settings.llm,
+            resources=rm,
+            scheduler=cancel_sched,
+            transport=httpx.MockTransport(_slow_chat_handler),
+        )
+        orch2 = ReviewOrchestrator(
+            settings=cancel_settings,
+            store=store2,
+            resources=rm,
+            scheduler=cancel_sched,
+            scanners=[RuffScanner()],
+            llm_provider=provider2,
+        )
+        try:
+            async with GitHubClient(TokenAuth("tok_cancel")) as client2:
+                review_task = asyncio.create_task(
+                    orch2.review_pull_request(
+                        client=client2,
+                        owner="octo",
+                        repo="demo",
+                        pr_number=21,
+                        arm=Arm.A2_LIGHT,
+                        dry_run=True,
+                    )
+                )
+                await asyncio.sleep(0.15)
+                review_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await review_task
+        finally:
+            await provider2.aclose()
+
+    assert cancel_sched.queue_depth() == 0
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_a2_ram_admission_denial_and_deadline_expiration(
+    tmp_path: Path,
+) -> None:
+    """RAM admission denial and deadline expiration yield PARTIAL with zero lost/dup units."""
+    files_payload = _twelve_unit_files()
+
+    chat_count = 0
+
+    class _DroppingRAMManager(ResourceManager):
+        def sample_once(self) -> SystemSample:
+            avail = 8.0 if chat_count < 2 else 0.70
+            sample = SystemSample(
+                ts=0.0,
+                available_ram_gib=avail,
+                total_ram_gib=16.0,
+                swap_used_gib=0.0,
+                swap_percent=0.0,
+                cpu_percent=10.0,
+                app_rss_mib=120.0,
+                ollama_rss_mib=2048.0,
+            )
+            self._last_sample = sample
+            return sample
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chat_count
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "qwen2.5-coder:3b"}]})
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        if request.url.path == "/api/chat":
+            chat_count += 1
+            frame = json.dumps({"message": {"content": '{"findings": []}'}, "done": True})
+            return httpx.Response(200, content=(frame + "\n").encode("utf-8"))
+        return httpx.Response(404)
+
+    ram_settings = Settings(
+        storage=StorageSettings(db_path=tmp_path / "ram_drop.db"),
+        resources=ResourceSettings(llm_queue_maxsize=4),
+    )
+    dropping_rm = _DroppingRAMManager(ram_settings.resources)
+    with (
+        SQLiteStore(ram_settings.storage.db_path) as store,
+        respx.mock(base_url="https://api.github.com") as gh_mock,
+    ):
+        _setup_github_mock(gh_mock, files_payload=files_payload)
+        provider = OllamaProvider(
+            settings=ram_settings.llm,
+            resources=dropping_rm,
+            transport=httpx.MockTransport(ok_handler),
+        )
+        orch = ReviewOrchestrator(
+            settings=ram_settings,
+            store=store,
+            resources=dropping_rm,
+            scanners=[RuffScanner()],
+            llm_provider=provider,
+        )
+        try:
+            async with GitHubClient(TokenAuth("tok_ram")) as client:
+                res_ram = await orch.review_pull_request(
+                    client=client,
+                    owner="octo",
+                    repo="demo",
+                    pr_number=21,
+                    arm=Arm.A2_LIGHT,
+                    dry_run=True,
+                )
+        finally:
+            await provider.aclose()
+
+    assert res_ram.status == ReviewStatus.PARTIAL
+    assert chat_count == 2
+    assert len(res_ram.skipped) == 10
+    assert len({s.task for s in res_ram.skipped}) == 10
+
+    # Expired shared deadline reports remaining units cleanly without duplicates
+    from reflexiguard.analysis.parsing import parse_source_units
+    from reflexiguard.core.llm_stage import run_llm_review_stage
+    from reflexiguard.core.models import ChangedFile, FileChangeStatus, PRContext
+
+    cf_auth = ChangedFile(
+        path=files_payload[0][0],
+        status=FileChangeStatus.ADDED,
+        bytes_size=len(files_payload[0][2]),
+        added_lines=tuple(range(1, len(files_payload[0][2].splitlines()) + 1)),
+    )
+    cf_util = ChangedFile(
+        path=files_payload[1][0],
+        status=FileChangeStatus.ADDED,
+        bytes_size=len(files_payload[1][2]),
+        added_lines=tuple(range(1, len(files_payload[1][2].splitlines()) + 1)),
+    )
+    units_map = {
+        cf_auth.path: parse_source_units(
+            cf_auth.path, files_payload[0][2], changed_lines=cf_auth.added_lines
+        ),
+        cf_util.path: parse_source_units(
+            cf_util.path, files_payload[1][2], changed_lines=cf_util.added_lines
+        ),
+    }
+    lines_map = {
+        cf_auth.path: files_payload[0][2].decode("utf-8").splitlines(),
+        cf_util.path: files_payload[1][2].decode("utf-8").splitlines(),
+    }
+    dl_rm = _HealthyHostResourceManager(ram_settings.resources)
+    provider_dl = OllamaProvider(
+        settings=ram_settings.llm,
+        resources=dl_rm,
+        transport=httpx.MockTransport(ok_handler),
+    )
+    try:
+        out_dl = await run_llm_review_stage(
+            arm=Arm.A2_LIGHT,
+            pr=PRContext(
+                owner="octo",
+                repo="demo",
+                pr_number=21,
+                base_sha="b1",
+                head_sha="h1",
+                files=(cf_auth, cf_util),
+            ),
+            units_by_file=units_map,
+            changed_files={cf_auth.path: cf_auth, cf_util.path: cf_util},
+            file_lines_by_path=lines_map,
+            static_findings=(),
+            settings=ram_settings,
+            store=None,
+            provider=provider_dl,
+            resources=dl_rm,
+            scheduler=PriorityTaskScheduler(llm_slots=1, max_queue_size=4),
+            symbol_index=None,
+            deadline=Deadline.start(0.01),
+        )
+    finally:
+        await provider_dl.aclose()
+
+    assert out_dl.stage_results[0].status == ReviewStatus.PARTIAL
+    assert len(out_dl.skipped_tasks) == 12
+    assert len({s.task for s in out_dl.skipped_tasks}) == 12
 
 
 @pytest.mark.asyncio

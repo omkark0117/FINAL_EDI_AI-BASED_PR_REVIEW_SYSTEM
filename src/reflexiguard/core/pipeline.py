@@ -184,7 +184,7 @@ class StaticAnalysisPipeline:
             if entry.is_dependency_manifest:
                 dep_hashes.append(f"{path}:{chash}")
 
-            text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+            text = raw_bytes.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
             file_lines_by_path[path] = text.split("\n")
 
             patch_text = (patches_by_path or {}).get(path, "")

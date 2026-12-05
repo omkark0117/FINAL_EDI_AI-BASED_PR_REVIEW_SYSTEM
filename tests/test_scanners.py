@@ -220,3 +220,58 @@ async def test_parallel_scanners_preserve_partial_results_on_failure_and_denial(
         )
         assert denied[0].status == ScannerStatus.SKIPPED
         assert denied[0].reason == "resource_admission_denied"
+
+
+@pytest.mark.asyncio
+async def test_bandit_safe_subprocess_vs_unsafe_shell_classification() -> None:
+    """Safe list-arg subprocess.run(shell=False) emits LOW warnings; shell=True is HIGH."""
+    safe_py = (
+        b"import subprocess\n\n"
+        b"def lookup_host(host: str) -> subprocess.CompletedProcess[str]:\n"
+        b"    return subprocess.run(\n"
+        b"        ['nslookup', host],\n"
+        b"        shell=False,\n"
+        b"        capture_output=True,\n"
+        b"        text=True,\n"
+        b"        check=True,\n"
+        b"    )\n"
+    )
+    unsafe_py = (
+        b"import os\n"
+        b"import subprocess\n\n"
+        b"def bad_shell(cmd: str) -> object:\n"
+        b"    return subprocess.run(cmd, shell=True)\n\n"
+        b"def bad_untrusted(cmd: list[str]) -> object:\n"
+        b"    return subprocess.run(cmd, shell=False)\n\n"
+        b"def bad_system(cmd: str) -> int:\n"
+        b"    return os.system(cmd)\n"
+    )
+
+    with SafeWorkdir() as wd:
+        wd.write_file("safe_subproc.py", safe_py)
+        wd.write_file("unsafe_subproc.py", unsafe_py)
+        res = await run_scanners_parallel(
+            [RuffScanner(), BanditScanner(), SecretsScanner(), RadonScanner()],
+            ScannerContext(
+                workdir=wd.root,
+                target_files=("safe_subproc.py", "unsafe_subproc.py"),
+                deadline=Deadline.start(25.0),
+                timeouts=TimeoutProfile(),
+                resources=ResourceManager(),
+            ),
+            max_workers=2,
+        )
+
+    bandit = next(r for r in res if r.scanner == "bandit")
+    assert bandit.status == ScannerStatus.SUCCESS
+
+    safe_findings = [f for f in bandit.scan.findings if f.file == "safe_subproc.py"]
+    assert {f.rule_id for f in safe_findings} >= {"BANDIT:B404", "BANDIT:B603", "BANDIT:B607"}
+    assert all(f.severity == Severity.LOW for f in safe_findings)
+    assert all(f.trace.stage == "bandit" and f.evidence for f in safe_findings)
+
+    unsafe_findings = [f for f in bandit.scan.findings if f.file == "unsafe_subproc.py"]
+    by_rule = {f.rule_id: f for f in unsafe_findings}
+    assert by_rule["BANDIT:B602"].severity == Severity.HIGH
+    assert by_rule["BANDIT:B605"].severity == Severity.HIGH
+    assert "BANDIT:B603" in by_rule

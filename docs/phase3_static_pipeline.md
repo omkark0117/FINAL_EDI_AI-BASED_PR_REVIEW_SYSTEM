@@ -14,7 +14,7 @@ Installed console entrypoint: `reflexiguard` (`reflexiguard.adapters.cli:main`).
 ## 2. Deterministic Scanner Suite & Coverage Semantics
 
 - **Ruff (`ruff`):** Style, bug-risk, and security lint (`S*` -> HIGH, `F/B/E9` -> MEDIUM, others -> LOW) on Python files.
-- **Bandit (`bandit`):** Python AST security checks mapped to CWE IDs and severity/confidence levels.
+- **Bandit (`bandit`):** Python AST security checks mapped to CWE IDs and severity/confidence levels. Conservative hygiene warnings (e.g., `B404` `import subprocess`, `B603` / `B607` with literal argument lists and `shell=False`) preserve their original rule IDs, exact evidence, and `LOW` severity so they remain distinguishable from confirmed `HIGH`/`CRITICAL` vulnerabilities (such as `B602` `shell=True`, `B608` SQL injection, or `B301` unsafe deserialization) and never trigger critical escalation or `--fail-on-high`.
 - **detect-secrets (`detect-secrets`):** Secret detection across text files with strict redaction (`[REDACTED <type>] hash=...`); raw secret lines are never stored or posted.
 - **Radon (`radon`):** Cyclomatic complexity analysis for Python functions/methods (`>=10` -> MEDIUM, `>=35` -> HIGH).
 - **Dependency Scanner (`pip-audit`):** Static, non-resolving analysis (`--no-deps --disable-pip`) on strictly pinned `requirements*.txt` specs only. Unpinned specs, editable/VCS installs, or non-requirements manifests (`package.json`, `poetry.lock`, `pyproject.toml`, `go.mod`, `Cargo.toml`) are reported as `PARTIAL` or `UNSUPPORTED` without executing package scripts or installing PR code.

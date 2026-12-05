@@ -228,3 +228,63 @@ def test_resource_manager_cpu_baseline_priming(monkeypatch: pytest.MonkeyPatch) 
     first = rm_real.sample_once()
     assert calls == [None, None]
     assert first.cpu_percent == 42.5
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_scheduler_bounded_producer_consumer_owner_isolation_and_dedupe() -> None:
+    sched = PriorityTaskScheduler(llm_slots=1, max_queue_size=4)
+    consumed: list[str] = []
+    depths: list[int] = []
+
+    # Pre-seed an external owner task occupying 1 slot; must remain untouched by owner="run-a"
+    sched.enqueue("ext-1", priority=TaskPriority.NORMAL, est_cost_sec=5.0, owner="external")
+
+    producer_done = False
+
+    async def _produce() -> None:
+        nonlocal producer_done
+        try:
+            for i in range(12):
+                pri = TaskPriority.HARD_RULE if i in (0, 1) else TaskPriority.NORMAL
+                await sched.enqueue_or_wait(
+                    f"unit-{i}",
+                    priority=pri,
+                    est_cost_sec=2.0,
+                    owner="run-a",
+                    wait_timeout_sec=2.0,
+                )
+                # Duplicate enqueue for same owner & task_id must not double-queue
+                await sched.enqueue_or_wait(
+                    f"unit-{i}",
+                    priority=pri,
+                    est_cost_sec=2.0,
+                    owner="run-a",
+                    wait_timeout_sec=2.0,
+                )
+                depths.append(sched.queue_depth())
+        finally:
+            producer_done = True
+            sched.wake_waiters()
+
+    prod_task = asyncio.create_task(_produce())
+    while True:
+        item = await sched.pop_next_wait(
+            owner="run-a",
+            producer_done=lambda: producer_done,
+            timeout_sec=2.0,
+        )
+        if item is None:
+            break
+        consumed.append(item.task_id)
+        await asyncio.sleep(0.002)
+
+    await prod_task
+    assert len(consumed) == 12
+    assert len(set(consumed)) == 12
+    assert consumed[:2] == ["unit-0", "unit-1"]
+    assert sched.peak_queue_depth() <= 4
+    assert all(d <= 4 for d in depths)
+    assert sched.count_owner("external") == 1
+    assert len(sched.remove_owner_tasks("external")) == 1
+    assert sched.queue_depth() == 0

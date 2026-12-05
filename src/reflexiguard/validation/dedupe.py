@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 from reflexiguard.core.models import Finding, FindingSource, Severity
+
+_RULE_CODE_RE = re.compile(r"([a-z]+\d+[a-z0-9]*)$")
+_IDENT_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]{2,}")
+_TRIVIAL_TOKENS = frozenset({"return", "def", "class", "self", "none", "true", "false", "import"})
 
 _SEVERITY_RANK: dict[Severity, int] = {
     Severity.CRITICAL: 5,
@@ -21,20 +26,76 @@ _SOURCE_PRIORITY: dict[FindingSource, int] = {
 }
 
 
-def _semantic_match(a: Finding, b: Finding) -> bool:
+def _extract_rule_code(rule_id: str) -> str | None:
+    tail = rule_id.strip().lower().replace("_", "-")
+    for sep in (":", "/"):
+        if sep in tail:
+            tail = tail.rsplit(sep, 1)[-1]
+    m = _RULE_CODE_RE.search(tail)
+    return m.group(1) if m else None
+
+
+def _evidence_tokens(evidence: str) -> set[str]:
+    return {t.lower() for t in _IDENT_RE.findall(evidence) if t.lower() not in _TRIVIAL_TOKENS}
+
+
+def _span_gap(a: Finding, b: Finding) -> int:
+    if a.line_end < b.line_start:
+        return b.line_start - a.line_end
+    if b.line_end < a.line_start:
+        return a.line_start - b.line_end
+    return 0
+
+
+def _same_cwe(a: Finding, b: Finding) -> bool:
+    return bool(a.cwe and b.cwe and a.cwe.strip().upper() == b.cwe.strip().upper())
+
+
+def _semantic_match(a: Finding, b: Finding, *, gap: int) -> bool:
+    code_a = _extract_rule_code(a.rule_id)
+    code_b = _extract_rule_code(b.rule_id)
+    if code_a is not None and code_b is not None and code_a != code_b:
+        return False
+
     if a.cwe and b.cwe:
         return a.cwe.strip().upper() == b.cwe.strip().upper()
-    return a.category.strip().lower() == b.category.strip().lower()
+
+    if a.category.strip().lower() != b.category.strip().lower():
+        return False
+
+    if gap == 0:
+        return True
+    if code_a is not None and code_a == code_b:
+        return True
+    return bool(_evidence_tokens(a.evidence) & _evidence_tokens(b.evidence))
+
+
+def _match_score(existing: Finding, incoming: Finding, tolerance: int) -> tuple[int, ...] | None:
+    if existing.file != incoming.file:
+        return None
+    gap = _span_gap(existing, incoming)
+    if gap > tolerance:
+        return None
+    if not _semantic_match(existing, incoming, gap=gap):
+        return None
+
+    code_e = _extract_rule_code(existing.rule_id)
+    code_i = _extract_rule_code(incoming.rule_id)
+    same_code = int(code_e is not None and code_e == code_i)
+    same_cwe = int(_same_cwe(existing, incoming))
+    shared_ev = len(_evidence_tokens(existing.evidence) & _evidence_tokens(incoming.evidence))
+    return (
+        same_code,
+        same_cwe,
+        shared_ev,
+        -gap,
+        _SOURCE_PRIORITY[existing.source],
+        _SEVERITY_RANK[existing.severity],
+    )
 
 
 def _near_span(a: Finding, b: Finding, tolerance: int) -> bool:
-    if a.file != b.file:
-        return False
-    if not _semantic_match(a, b):
-        return False
-    a_lo = a.line_start - tolerance
-    a_hi = a.line_end + tolerance
-    return not (b.line_end < a_lo or b.line_start > a_hi)
+    return _match_score(a, b, tolerance) is not None
 
 
 def _merge_pair(existing: Finding, incoming: Finding) -> Finding:
@@ -93,10 +154,12 @@ def deduplicate_findings(
             continue
 
         matched_idx: int | None = None
+        best_score: tuple[int, ...] | None = None
         for idx, existing in enumerate(deduped):
-            if _near_span(existing, item, line_tolerance):
+            score = _match_score(existing, item, line_tolerance)
+            if score is not None and (best_score is None or score > best_score):
+                best_score = score
                 matched_idx = idx
-                break
 
         if matched_idx is not None:
             deduped[matched_idx] = _merge_pair(deduped[matched_idx], item)

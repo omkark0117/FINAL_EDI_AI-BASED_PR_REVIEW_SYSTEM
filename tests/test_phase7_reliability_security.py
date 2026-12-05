@@ -21,6 +21,7 @@ from reflexiguard.adapters.cli import app
 from reflexiguard.analysis.incremental import SafeWorkdir, validate_relative_repo_path
 from reflexiguard.analysis.scanners import run_subprocess_bounded
 from reflexiguard.analysis.scanners.bandit_scanner import BanditScanner
+from reflexiguard.analysis.scanners.radon_scanner import RadonScanner
 from reflexiguard.analysis.scanners.ruff_scanner import RuffScanner
 from reflexiguard.cache.store import SQLiteStore
 from reflexiguard.config.settings import (
@@ -539,3 +540,157 @@ def test_policy_eval_objective_d_metrics_and_cli_sealed_test_block() -> None:
         res = runner.invoke(app, args)
         assert res.exit_code != 0
         assert expected_substr in (res.output + getattr(res, "stderr", "")).lower()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_utf8_bom_python_file_completes_without_radon_parse_error(
+    tmp_path: Path,
+) -> None:
+    """UTF-8 BOM prefixed Python files must not trigger radon_file_parse_error PARTIAL."""
+    settings = Settings(storage=StorageSettings(db_path=tmp_path / "bom.db"))
+    bom_src = (
+        b"\xef\xbb\xbfimport pickle\n\n"
+        b"def load_data(raw: bytes) -> object:\n"
+        b"    return pickle.loads(raw)\n"
+    )
+    bom_patch = (
+        "@@ -0,0 +1,4 @@\n"
+        "+import pickle\n+\n"
+        "+def load_data(raw: bytes) -> object:\n"
+        "+    return pickle.loads(raw)\n"
+    )
+
+    with (
+        SQLiteStore(settings.storage.db_path) as store,
+        respx.mock(base_url="https://api.github.com") as gh_mock,
+    ):
+        _setup_mock_pr(
+            gh_mock,
+            pr_number=73,
+            file_entries=[
+                {
+                    "filename": "review_target.py",
+                    "status": "added",
+                    "changes": 4,
+                    "patch": bom_patch,
+                }
+            ],
+            contents_by_path={"review_target.py": bom_src},
+        )
+        orch = ReviewOrchestrator(
+            settings=settings,
+            store=store,
+            resources=_ControlledHostResources(),
+            scanners=[RuffScanner(), BanditScanner(), RadonScanner()],
+            report_dir=tmp_path / "reports",
+        )
+        async with GitHubClient(TokenAuth("dummy-token")) as client:
+            result = await orch.review_pull_request(
+                client=client,
+                owner="octo",
+                repo="demo",
+                pr_number=73,
+                arm=Arm.A1_STATIC,
+                dry_run=True,
+            )
+
+    assert result.status == ReviewStatus.COMPLETE
+    assert not any("radon_file_parse_error" in r for r in result.partial_reasons)
+    assert any(f.rule_id == "BANDIT:B301" for f in result.findings)
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_stale_cached_bom_evidence_does_not_drop_or_partial(
+    tmp_path: Path,
+) -> None:
+    """Stale cached scanner findings with UTF-8 BOM evidence still ground on BOM-stripped lines."""
+    from reflexiguard.analysis.incremental import compute_content_sha256
+    from reflexiguard.core.models import FindingTrace
+    from reflexiguard.core.pipeline import build_static_cache_key
+
+    settings = Settings(storage=StorageSettings(db_path=tmp_path / "stale_bom.db"))
+    bom_src = (
+        b"\xef\xbb\xbfimport pickle\n\n"
+        b"def load_data(raw: bytes) -> object:\n"
+        b"    return pickle.loads(raw)\n"
+    )
+    bom_patch = (
+        "@@ -0,0 +1,4 @@\n"
+        "+import pickle\n+\n"
+        "+def load_data(raw: bytes) -> object:\n"
+        "+    return pickle.loads(raw)\n"
+    )
+    scanner = BanditScanner()
+    content_hash = compute_content_sha256(bom_src)
+    cache_key = build_static_cache_key(
+        content_hash=content_hash,
+        dep_context_hash="none",
+        scanner_name=scanner.name,
+        scanner_version=scanner.version,
+        ruleset_version=scanner.ruleset_version,
+        repo_policy_hash="default",
+    )
+    stale_finding_payload = {
+        "fingerprint": "a" * 64,
+        "source": "scanner",
+        "rule_id": "BANDIT:B403",
+        "category": "security",
+        "severity": "LOW",
+        "confidence": 0.92,
+        "file": "review_target.py",
+        "line_start": 1,
+        "line_end": 1,
+        "evidence": "\ufeffimport pickle",
+        "message": "Consider possible security implications associated with pickle module.",
+        "suggested_fix": "",
+        "cwe": "CWE-502",
+        "trace": FindingTrace(stage="bandit").model_dump(mode="json"),
+    }
+
+    with (
+        SQLiteStore(settings.storage.db_path) as store,
+        respx.mock(base_url="https://api.github.com") as gh_mock,
+    ):
+        store.put_scan_result(
+            cache_key=cache_key,
+            unit_id="u-bom-stale",
+            scanner=scanner.name,
+            result_payload={"findings": [stale_finding_payload]},
+            ttl_sec=3600.0,
+        )
+        _setup_mock_pr(
+            gh_mock,
+            pr_number=74,
+            file_entries=[
+                {
+                    "filename": "review_target.py",
+                    "status": "added",
+                    "changes": 4,
+                    "patch": bom_patch,
+                }
+            ],
+            contents_by_path={"review_target.py": bom_src},
+        )
+        orch = ReviewOrchestrator(
+            settings=settings,
+            store=store,
+            resources=_ControlledHostResources(),
+            scanners=[scanner, RadonScanner()],
+            report_dir=tmp_path / "reports",
+        )
+        async with GitHubClient(TokenAuth("dummy-token")) as client:
+            result = await orch.review_pull_request(
+                client=client,
+                owner="octo",
+                repo="demo",
+                pr_number=74,
+                arm=Arm.A1_STATIC,
+                dry_run=True,
+            )
+
+    assert result.status == ReviewStatus.COMPLETE
+    assert result.dropped_findings == 0
+    assert result.partial_reasons == ()
+    assert any(
+        f.rule_id == "BANDIT:B403" and f.evidence == "import pickle" for f in result.findings
+    )

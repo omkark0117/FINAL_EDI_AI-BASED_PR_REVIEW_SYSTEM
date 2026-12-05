@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -34,6 +36,7 @@ class ScheduledTask:
     seq: int
     model_affinity: str | None = None
     payload: Any = field(default=None)
+    owner: str | None = None
 
     def sort_key(
         self,
@@ -68,8 +71,15 @@ class PriorityTaskScheduler:
         self._clock = clock
         self._seq = 0
         self._queue: list[ScheduledTask] = []
+        self._peak_queue_depth = 0
         self._active_model: str | None = None
         self._in_flight: dict[str, asyncio.Future[Any]] = {}
+        self._slot_waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = deque()
+        self._work_waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = deque()
+
+    @property
+    def max_queue_size(self) -> int:
+        return self._max_queue_size
 
     @property
     def active_model(self) -> str | None:
@@ -82,6 +92,33 @@ class PriorityTaskScheduler:
     def queue_depth(self) -> int:
         return len(self._queue)
 
+    def peak_queue_depth(self) -> int:
+        """Return highest concurrent queue occupancy observed by this scheduler."""
+        return self._peak_queue_depth
+
+    def count_owner(self, owner: str) -> int:
+        """Return queued task count matching ``owner``."""
+        return sum(1 for item in self._queue if item.owner == owner)
+
+    @staticmethod
+    def _wake(waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Event]]) -> None:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        while waiters:
+            loop, ev = waiters.popleft()
+            if running_loop is loop:
+                ev.set()
+            elif not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(ev.set)
+
+    def wake_waiters(self) -> None:
+        """Wake any async producer/consumer waiters checking queue or completion state."""
+        self._wake(self._slot_waiters)
+        self._wake(self._work_waiters)
+
     def enqueue(
         self,
         task_id: str,
@@ -90,8 +127,12 @@ class PriorityTaskScheduler:
         est_cost_sec: float,
         model_affinity: str | None = None,
         payload: Any = None,
+        owner: str | None = None,
     ) -> ScheduledTask:
         """Enqueue a task or raise ``ResourceAdmissionError`` on full queue backpressure."""
+        for existing in self._queue:
+            if existing.task_id == task_id and existing.owner == owner:
+                return existing
         if len(self._queue) >= self._max_queue_size:
             raise ResourceAdmissionError(
                 f"Scheduler queue full ({self._max_queue_size}); backpressure applied."
@@ -105,17 +146,79 @@ class PriorityTaskScheduler:
             seq=self._seq,
             model_affinity=model_affinity,
             payload=payload,
+            owner=owner,
         )
         self._queue.append(item)
+        self._peak_queue_depth = max(self._peak_queue_depth, len(self._queue))
+        self._wake(self._work_waiters)
         return item
 
-    def pop_next(self) -> ScheduledTask | None:
+    async def enqueue_or_wait(
+        self,
+        task_id: str,
+        *,
+        priority: TaskPriority,
+        est_cost_sec: float,
+        model_affinity: str | None = None,
+        payload: Any = None,
+        owner: str | None = None,
+        wait_timeout_sec: float | None = None,
+    ) -> ScheduledTask:
+        """Enqueue when capacity permits, waiting for slot release on backpressure."""
+        loop = asyncio.get_running_loop()
+        deadline_at = (
+            None if wait_timeout_sec is None else (loop.time() + max(0.0, wait_timeout_sec))
+        )
+        while True:
+            for existing in self._queue:
+                if existing.task_id == task_id and existing.owner == owner:
+                    return existing
+            if len(self._queue) < self._max_queue_size:
+                return self.enqueue(
+                    task_id,
+                    priority=priority,
+                    est_cost_sec=est_cost_sec,
+                    model_affinity=model_affinity,
+                    payload=payload,
+                    owner=owner,
+                )
+
+            remaining: float | None = None
+            if deadline_at is not None:
+                remaining = deadline_at - loop.time()
+                if remaining <= 0.0:
+                    raise ResourceAdmissionError(
+                        f"Scheduler queue full ({self._max_queue_size}); backpressure applied."
+                    )
+
+            entry = (loop, asyncio.Event())
+            self._slot_waiters.append(entry)
+            try:
+                if remaining is None:
+                    await entry[1].wait()
+                else:
+                    try:
+                        await asyncio.wait_for(entry[1].wait(), timeout=remaining)
+                    except TimeoutError as exc:
+                        raise ResourceAdmissionError(
+                            f"Scheduler queue full ({self._max_queue_size}); backpressure applied."
+                        ) from exc
+            finally:
+                with contextlib.suppress(ValueError):
+                    self._slot_waiters.remove(entry)
+
+    def pop_next(self, *, owner: str | None = None) -> ScheduledTask | None:
         """Pop the highest-priority task accounting for aging and model affinity."""
-        if not self._queue:
+        candidates = (
+            range(len(self._queue))
+            if owner is None
+            else [i for i, item in enumerate(self._queue) if item.owner == owner]
+        )
+        if not candidates:
             return None
         now = self._clock()
         best_idx = min(
-            range(len(self._queue)),
+            candidates,
             key=lambda i: self._queue[i].sort_key(
                 now=now,
                 aging_interval_sec=self._aging_interval_sec,
@@ -125,7 +228,59 @@ class PriorityTaskScheduler:
         chosen = self._queue.pop(best_idx)
         if chosen.model_affinity is not None:
             self._active_model = chosen.model_affinity
+        self._wake(self._slot_waiters)
         return chosen
+
+    async def pop_next_wait(
+        self,
+        *,
+        owner: str | None = None,
+        producer_done: Callable[[], bool],
+        timeout_sec: float | None = None,
+    ) -> ScheduledTask | None:
+        """Wait for and pop the next queued task until available, done, or timed out."""
+        loop = asyncio.get_running_loop()
+        deadline_at = None if timeout_sec is None else (loop.time() + max(0.0, timeout_sec))
+        while True:
+            task = self.pop_next(owner=owner)
+            if task is not None:
+                return task
+            if producer_done():
+                return None
+
+            remaining: float | None = None
+            if deadline_at is not None:
+                remaining = deadline_at - loop.time()
+                if remaining <= 0.0:
+                    return None
+
+            entry = (loop, asyncio.Event())
+            self._work_waiters.append(entry)
+            try:
+                if remaining is None:
+                    await entry[1].wait()
+                else:
+                    try:
+                        await asyncio.wait_for(entry[1].wait(), timeout=remaining)
+                    except TimeoutError:
+                        return self.pop_next(owner=owner)
+            finally:
+                with contextlib.suppress(ValueError):
+                    self._work_waiters.remove(entry)
+
+    def remove_owner_tasks(self, owner: str) -> list[ScheduledTask]:
+        """Remove and return any pending queued tasks belonging to ``owner``."""
+        removed: list[ScheduledTask] = []
+        kept: list[ScheduledTask] = []
+        for item in self._queue:
+            if item.owner == owner:
+                removed.append(item)
+            else:
+                kept.append(item)
+        if removed:
+            self._queue = kept
+            self.wake_waiters()
+        return removed
 
     async def run_llm_slot(
         self,

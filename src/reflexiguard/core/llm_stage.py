@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -280,9 +282,62 @@ def _collect_eligible_units(
     ]
 
 
-def _enqueue_units(
-    *,
+def _prioritize_units(
     eligible_units: Sequence[ChangedUnit],
+    changed_files: Mapping[str, ChangedFile],
+) -> list[ChangedUnit]:
+    """Deduplicate by unit_id and sort deterministically by priority, file, and line."""
+    seen_ids: set[str] = set()
+    unique: list[ChangedUnit] = []
+    for unit in eligible_units:
+        if unit.unit_id not in seen_ids:
+            seen_ids.add(unit.unit_id)
+            unique.append(unit)
+    return sorted(
+        unique,
+        key=lambda u: (int(_unit_priority(u, changed_files)), u.file_path, u.line_start),
+    )
+
+
+def _record_skipped_units(
+    units: Sequence[ChangedUnit],
+    *,
+    reason: str,
+    partial_prefix: str | None,
+    recorded_skips: set[str],
+    acc: _StageAccumulator,
+    timed_out: bool = False,
+) -> None:
+    """Record skipped units once without duplicating task entries or partial reasons."""
+    for unit in units:
+        if unit.unit_id in recorded_skips:
+            continue
+        recorded_skips.add(unit.unit_id)
+        acc.skipped_tasks.append(SkippedTask(task=f"llm:{unit.unit_id}", reason=reason))
+        if partial_prefix is not None:
+            acc.partial_reasons.append(f"{partial_prefix}{unit.unit_id}")
+    if units:
+        acc.any_partial = True
+        if timed_out:
+            acc.any_timed_out = True
+
+
+@dataclass(slots=True)
+class _ScheduleState:
+    """Mutable coordinator state shared between bounded producer and consumer."""
+
+    run_owner: str
+    prioritized: list[ChangedUnit]
+    produced_idx: int = 0
+    producer_done: bool = False
+    stop_producing: bool = False
+    consumed_units: set[str] = field(default_factory=set)
+    recorded_skips: set[str] = field(default_factory=set)
+
+
+async def _produce_units(
+    state: _ScheduleState,
+    *,
     arm: Arm,
     active_model: str,
     file_lines_by_path: Mapping[str, Sequence[str]],
@@ -290,34 +345,96 @@ def _enqueue_units(
     settings: Settings,
     store: SQLiteStore | None,
     scheduler: PriorityTaskScheduler,
+    deadline: Deadline,
     acc: _StageAccumulator,
 ) -> None:
+    """Enqueue prioritized units into bounded scheduler waiting cleanly for slots."""
     estimator = LLMTimeEstimator(settings=settings.llm, store=store)
-    prioritized = sorted(
-        eligible_units,
-        key=lambda u: (int(_unit_priority(u, changed_files)), u.file_path, u.line_start),
-    )
     out_budget = settings.llm.num_predict if arm == Arm.A2_LIGHT else settings.llm.a3_num_predict
-    for unit in prioritized:
-        unit_text = _unit_head_snippet(file_lines_by_path[unit.file_path], unit)
-        est = estimator.estimate_latency(
-            model=active_model,
-            prompt_tokens=max(64, estimate_tokens(unit_text)),
-            expected_output_tokens=out_budget,
-            is_cold_load=False,
-        )
-        try:
-            scheduler.enqueue(
-                f"llm:{unit.unit_id}",
-                priority=_unit_priority(unit, changed_files),
-                est_cost_sec=est.total_sec,
-                model_affinity=active_model,
-                payload=unit,
+    try:
+        for idx, unit in enumerate(state.prioritized):
+            if state.stop_producing:
+                break
+            if deadline.is_expired() or not deadline.has_useful_budget(3.0):
+                _record_skipped_units(
+                    state.prioritized[idx:],
+                    reason="Deadline budget exhausted before queueing LLM unit.",
+                    partial_prefix="Deadline budget exhausted for unit ",
+                    recorded_skips=state.recorded_skips,
+                    acc=acc,
+                    timed_out=True,
+                )
+                break
+            unit_text = _unit_head_snippet(file_lines_by_path[unit.file_path], unit)
+            est = estimator.estimate_latency(
+                model=active_model,
+                prompt_tokens=max(64, estimate_tokens(unit_text)),
+                expected_output_tokens=out_budget,
+                is_cold_load=False,
             )
-        except ResourceAdmissionError as exc:
-            acc.skipped_tasks.append(SkippedTask(task=f"llm:{unit.unit_id}", reason=str(exc)))
-            acc.partial_reasons.append(f"Queue limit reached: skipped unit {unit.unit_id}")
-            acc.any_partial = True
+            wait_timeout = max(0.01, min(deadline.remaining(), settings.timeouts.llm_total_cap_sec))
+            try:
+                await scheduler.enqueue_or_wait(
+                    f"llm:{unit.unit_id}",
+                    priority=_unit_priority(unit, changed_files),
+                    est_cost_sec=est.total_sec,
+                    model_affinity=active_model,
+                    payload=unit,
+                    owner=state.run_owner,
+                    wait_timeout_sec=wait_timeout,
+                )
+                state.produced_idx = idx + 1
+            except ResourceAdmissionError as exc:
+                is_timeout = deadline.is_expired() or not deadline.has_useful_budget(3.0)
+                _record_skipped_units(
+                    state.prioritized[idx:],
+                    reason=(
+                        "Deadline budget exhausted while waiting for scheduler queue."
+                        if is_timeout
+                        else str(exc)
+                    ),
+                    partial_prefix=(
+                        "Deadline budget exhausted for unit "
+                        if is_timeout
+                        else "Queue limit reached: skipped unit "
+                    ),
+                    recorded_skips=state.recorded_skips,
+                    acc=acc,
+                    timed_out=is_timeout,
+                )
+                break
+    finally:
+        state.producer_done = True
+        scheduler.wake_waiters()
+
+
+async def _cleanup_schedule(
+    state: _ScheduleState,
+    *,
+    producer_task: asyncio.Task[None],
+    scheduler: PriorityTaskScheduler,
+    acc: _StageAccumulator,
+) -> None:
+    """Cancel producer, await cleanly, and record any remaining unconsumed units."""
+    state.stop_producing = True
+    if not producer_task.done():
+        producer_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await producer_task
+    leftover_tasks = scheduler.remove_owner_tasks(state.run_owner)
+    leftover_units = [
+        t.payload for t in leftover_tasks if isinstance(t.payload, ChangedUnit)
+    ] + state.prioritized[state.produced_idx :]
+    unrecorded = [u for u in leftover_units if u.unit_id not in state.consumed_units]
+    if unrecorded:
+        _record_skipped_units(
+            unrecorded,
+            reason="Deadline budget exhausted before remaining LLM units completed.",
+            partial_prefix="Deadline budget exhausted for unit ",
+            recorded_skips=state.recorded_skips,
+            acc=acc,
+            timed_out=True,
+        )
 
 
 def _prepare_unit_context(
@@ -796,16 +913,9 @@ async def run_llm_review_stage(
         llm_slots=settings.resources.llm_slots,
         max_queue_size=settings.resources.llm_queue_maxsize,
     )
-    _enqueue_units(
-        eligible_units=eligible_units,
-        arm=arm,
-        active_model=active_model,
-        file_lines_by_path=file_lines_by_path,
-        changed_files=changed_files,
-        settings=settings,
-        store=store,
-        scheduler=active_scheduler,
-        acc=acc,
+    state = _ScheduleState(
+        run_owner=f"llm-stage:{uuid.uuid4().hex[:12]}",
+        prioritized=_prioritize_units(eligible_units, changed_files),
     )
 
     code_retriever = (
@@ -840,43 +950,84 @@ async def run_llm_review_stage(
     repo_slug = f"{pr.owner}/{pr.repo}"
     patch_map = patches_by_path or {}
 
-    while True:
-        task = active_scheduler.pop_next()
-        if task is None:
-            break
-        if not isinstance(task.payload, ChangedUnit):
-            continue
-        ctx = _prepare_unit_context(
-            unit=task.payload,
+    producer_task = asyncio.create_task(
+        _produce_units(
+            state,
             arm=arm,
-            repo_slug=repo_slug,
             active_model=active_model,
-            model_digest=model_digest,
-            prompt_ver=prompt_ver,
-            params_hash=params_hash,
-            repo_policy_hash=repo_policy_hash,
-            dep_context_hash_base=dep_context_hash_base,
-            file_lines_by_path=file_lines_by_path,
-            patches_by_path=patch_map,
-            static_findings=static_findings,
-            code_retriever=code_retriever,
-            docs_retriever=docs_retriever,
-        )
-        await _execute_unit(
-            unit=task.payload,
-            arm=arm,
-            ctx=ctx,
-            active_model=active_model,
-            prompt_ver=prompt_ver,
             file_lines_by_path=file_lines_by_path,
             changed_files=changed_files,
-            units_by_file=units_by_file,
-            allowed_files=allowed_files,
-            provider=provider,
             settings=settings,
             store=store,
-            resources=resources,
+            scheduler=active_scheduler,
             deadline=deadline,
+            acc=acc,
+        )
+    )
+    try:
+        while True:
+            wait_sec = None if state.producer_done else max(0.01, deadline.remaining())
+            task = await active_scheduler.pop_next_wait(
+                owner=state.run_owner,
+                producer_done=lambda: state.producer_done,
+                timeout_sec=wait_sec,
+            )
+            if task is None:
+                break
+            if not isinstance(task.payload, ChangedUnit):
+                continue
+            unit = task.payload
+            if unit.unit_id in state.consumed_units:
+                continue
+            if deadline.is_expired():
+                _record_skipped_units(
+                    [unit],
+                    reason="Deadline budget exhausted before LLM call.",
+                    partial_prefix="Deadline budget exhausted for unit ",
+                    recorded_skips=state.recorded_skips,
+                    acc=acc,
+                    timed_out=True,
+                )
+                break
+            state.consumed_units.add(unit.unit_id)
+            ctx = _prepare_unit_context(
+                unit=unit,
+                arm=arm,
+                repo_slug=repo_slug,
+                active_model=active_model,
+                model_digest=model_digest,
+                prompt_ver=prompt_ver,
+                params_hash=params_hash,
+                repo_policy_hash=repo_policy_hash,
+                dep_context_hash_base=dep_context_hash_base,
+                file_lines_by_path=file_lines_by_path,
+                patches_by_path=patch_map,
+                static_findings=static_findings,
+                code_retriever=code_retriever,
+                docs_retriever=docs_retriever,
+            )
+            await _execute_unit(
+                unit=unit,
+                arm=arm,
+                ctx=ctx,
+                active_model=active_model,
+                prompt_ver=prompt_ver,
+                file_lines_by_path=file_lines_by_path,
+                changed_files=changed_files,
+                units_by_file=units_by_file,
+                allowed_files=allowed_files,
+                provider=provider,
+                settings=settings,
+                store=store,
+                resources=resources,
+                deadline=deadline,
+                acc=acc,
+            )
+    finally:
+        await _cleanup_schedule(
+            state,
+            producer_task=producer_task,
+            scheduler=active_scheduler,
             acc=acc,
         )
 

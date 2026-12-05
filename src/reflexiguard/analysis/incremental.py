@@ -460,11 +460,11 @@ class SafeWorkdir:
                 code="UNSAFE_SYMLINK",
             )
 
-        # Normalize text newlines cleanly for scanners on Windows, preserving binary untouched
+        # Normalize text newlines and strip leading UTF-8 BOM for scanners on Windows
         payload = content
         if not is_probably_binary(safe_rel, content):
             try:
-                text = content.decode("utf-8")
+                text = content.decode("utf-8-sig")
                 payload = normalize_newlines(text).encode("utf-8")
             except UnicodeDecodeError:
                 payload = content

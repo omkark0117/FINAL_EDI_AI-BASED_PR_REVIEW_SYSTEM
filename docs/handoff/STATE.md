@@ -1,8 +1,8 @@
 # ReflexiGuard V2 — Project State
 
 ## Current Phase & Status
-- **Phase:** Phase 7 — Final Hardening, Evaluation & Release Readiness Complete (uncommitted on `v2/dev`, awaiting user review & explicit commit/push approval)
-- **Active Branch:** `v2/dev` (base commit `f8f52bf53df9823e37a994af3ee69c6cbb69ff5e`; `main` untouched at `68c62e84`)
+- **Phase:** Post-Phase 7 Hardening Fix (`v2/dev` working tree, uncommitted — fixed `dedupe.py` best-match attribution & UTF-8 BOM `radon_file_parse_error` discovered during real GitHub PR #1 test on `maham04n-cyb/codealpha_Secure-Coding-Review`)
+- **Active Branch:** `v2/dev` (HEAD `0ae41899756f12c2d484e4dce2c86c2acfd45fb3`; `main` untouched at `68c62e84`)
 - **V1 Reference:** `C:\Users\DELL\ReflexiCode-Guard` untouched at `70e9db44` (read-only external reference per ADR-002)
 
 ## Completed
@@ -39,11 +39,16 @@
   - SQLite `SCHEMA_VERSION = 2` adding `webhook_deliveries`, atomic delivery claim/dedupe, crash recovery, and dashboard read queries (`cache/{migrations,store}.py`)
   - FastAPI service (`adapters/{app,webhook,dashboard}.py`) & `reflexiguard serve` CLI (`adapters/cli.py`): constant-time HMAC-SHA256 verification, payload size limits, bounded async queue (`HTTP 202`/`503`), stale-SHA supersession, read-only XSS-escaped monitor (`ADR-008`, `docs/phase6_webhook_and_dashboard.md`)
   - `PublishSummary` & `ReviewOrchestrator` escalation attempt/success/error tracking + non-crashing publish guard (`github/publisher.py`, `core/orchestrator.py`)
-- **Phase 7 (Final Hardening, Evaluation & Release Readiness — Local Working Tree):**
+- **Phase 7 (Final Hardening, Evaluation & Release Readiness — `0ae4189`):**
   - Extended `benchmarks/policy_eval.py` (`StrategyEvaluation`) with `compute_sec_per_pr`, `per_severity_detection`, `resource_consumption`, and case-cluster `bootstrap_ci_95` strictly on `dev`/`val` (`21` cases / `35` units; `sealed_test` untouched & blocked)
   - Added failure-injection & security regression suite (`tests/test_phase7_reliability_security.py`) covering prompt-injection escaping, path traversal/UNC boundaries, deleted/binary/oversized PR skips, malformed/truncated JSON recovery with A1 preservation, `deep_model` RAM fallback, and recursive process-tree kill
   - Verified live CPU-only local Ollama (`qwen2.5-coder:3b`) via `real_model` pytest, `benchmark models`, `/api/ps`, and live `/dashboard/health`
   - Authored release & defense documentation: [README.md](../../README.md), [VIVA.md](../../VIVA.md), and [phase7_final_evaluation.md](../phase7_final_evaluation.md)
+- **Post-Phase 7 Real-PR Investigation Fixes (Local Working Tree):**
+  - Fixed `deduplicate_findings` (`src/reflexiguard/validation/dedupe.py`) to reject cross-code conflicts (`b301` vs `b602`), guard non-overlapping generic category merges without evidence/code overlap, and pick the best-scoring anchor rather than greedy severity-first `break`
+  - Fixed UTF-8 BOM handling in `SafeWorkdir.write_file` (`analysis/incremental.py`), `StaticAnalysisPipeline` (`core/pipeline.py`), and `normalize_evidence` (`validation/fingerprint.py`) via `utf-8-sig` / leading-`\ufeff` normalization so BOM-prefixed Python files neither trigger `radon_file_parse_error` nor drop previously cached `\ufeff...` scanner findings as ungrounded (`dropped_ungrounded_findings:1`)
+  - Fixed A2/A3 bounded producer-consumer queueing (`resources/scheduler.py`, `core/llm_stage.py`) so `PriorityTaskScheduler(max_queue_size=4)` streams >4 eligible units to completion without dropping queued overflow while preserving cap `<=4`, priority order, RAM admission, deadline draining, owner isolation, and cancellation cleanup (verified via 12-unit tests and PR #3 reproduction)
+  - Verified and documented Bandit conservative `LOW` subprocess hygiene warnings (`B404`, `B603`, `B607` with list args and `shell=False`) vs `HIGH`/`CRITICAL` detections (`B602`, `B605`) in `docs/phase3_static_pipeline.md` and `tests/test_scanners.py`
 
 ## Environment Facts
 - OS: Windows 11 (`i5-1334U`, 10 cores / 12 threads, 15.69 GiB RAM)
@@ -51,34 +56,41 @@
 - Ollama: `0.40.19` (`qwen2.5-coder:3b`, `qwen2.5-coder:7b`)
 
 ## Known Issues & Open Decisions
-- Phase 7 implementation and release documentation are local in the `v2/dev` working tree (uncommitted/unpushed pending user review and explicit approval).
+- Post-Phase 7 bug fixes (`dedupe.py` attribution & UTF-8 BOM Radon parsing) are local in the `v2/dev` working tree (uncommitted/unpushed pending user review).
 - Bundled `src/reflexiguard/policy/params.json` remains in conservative `COLD_START` status because Benchmark v0 `dev`+`val` holds fewer than `200` (`cold_start_min_samples`) labeled units (`14 dev + 7 val` PR cases / `35` units); `sealed_test` remains untouched and blocked.
 - Static dependency scanning supports pinned `requirements*.txt` (`--no-deps --disable-pip`); lockfiles/non-requirements manifests and unpinned specs report `PARTIAL`/`UNSUPPORTED`.
 - Live GitHub API/webhook end-to-end tests rely on `respx` mocks unless `GITHUB_TOKEN`/`GITHUB_WEBHOOK_SECRET` are provided manually.
 
 ## Deterministic Repo Snapshot
 <!-- AUTO-GENERATED:START -->
-- **Branch / HEAD:** `v2/dev` @ `f8f52bf`
+- **Branch / HEAD:** `v2/dev` @ `0ae4189`
 - **ADRs Recorded:** 8
 - **Python Modules in `src/`:** 62
 - **Recent Commits:**
 ```text
+0ae4189 feat(phase7): finalize hardening, evaluation metrics, and release docs
 f8f52bf feat(phase6): add webhook intake, escalation tracking, and read-only dashboard
 39e34ba feat(phase5): implement learned cost-aware VOI escalation policy
 60006f7 feat(phase4): implement local Ollama A2/A3 review, retrieval, and benchmarking
 1ec7f75 feat(phase3): implement deterministic static PR review pipeline
-1602287 fix(phase2.1): harden sqlite concurrency and resource cleanup
 ```
 - **Working Tree (`git status -sb`):**
 ```text
 ## v2/dev...origin/v2/dev
- M README.md
- M benchmarks/policy_eval.py
- M docs/architecture.md
  M docs/handoff/NEXT.md
  M docs/handoff/STATE.md
-?? VIVA.md
-?? docs/phase7_final_evaluation.md
-?? tests/test_phase7_reliability_security.py
+ M docs/phase3_static_pipeline.md
+ M src/reflexiguard/analysis/incremental.py
+ M src/reflexiguard/core/llm_stage.py
+ M src/reflexiguard/core/pipeline.py
+ M src/reflexiguard/resources/scheduler.py
+ M src/reflexiguard/validation/dedupe.py
+ M src/reflexiguard/validation/fingerprint.py
+ M tests/test_analysis.py
+ M tests/test_orchestrator_a2_a3.py
+ M tests/test_phase7_reliability_security.py
+ M tests/test_resources.py
+ M tests/test_scanners.py
+ M tests/test_validation.py
 ```
 <!-- AUTO-GENERATED:END -->

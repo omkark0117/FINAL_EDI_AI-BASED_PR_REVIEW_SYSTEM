@@ -11,8 +11,8 @@ _SUMMARY_MARKER_PREFIX = "<!-- reflexiguard:summary:pr="
 
 
 def normalize_evidence(evidence: str, *, max_chars: int = 200) -> str:
-    """Normalize whitespace and newlines in a bounded finding evidence snippet."""
-    normalized = evidence.replace("\r\n", "\n").replace("\r", "\n")
+    """Normalize whitespace, newlines, and leading UTF-8 BOM in bounded finding evidence."""
+    normalized = evidence.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     collapsed = " ".join(normalized.strip().split())
     return collapsed[:max_chars]
 

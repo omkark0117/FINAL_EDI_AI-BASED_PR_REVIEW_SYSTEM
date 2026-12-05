@@ -149,3 +149,37 @@ def test_tree_sitter_extracts_python_units_and_handles_syntax_errors(tmp_path: P
         assert enc is not None
         assert enc.symbol_name == "AuthService.verify"
         assert idx.search_symbol("verify")
+
+
+def test_bom_unicode_empty_crlf_and_renamed_file_handling() -> None:
+    """BOM, Unicode identifiers/comments, CRLF/LF, empty files, and renames parse safely."""
+    with SafeWorkdir() as wd:
+        bom_crlf = "\ufeff# café comment\r\ndef greet_π() -> str:\r\n    return 'ok'\r\n".encode()
+        lf_bytes = "# café comment\ndef greet_π() -> str:\n    return 'ok'\n".encode()
+        written = wd.write_file("pkg/unicode_mod.py", bom_crlf)
+        assert written.read_bytes() == lf_bytes
+
+        empty_p = wd.write_file("pkg/empty.py", b"")
+        assert empty_p.read_bytes() == b""
+
+    units_unicode = parse_source_units("pkg/unicode_mod.py", bom_crlf, changed_lines=(2, 3))
+    assert any(u.symbol_name == "greet_π" for u in units_unicode)
+
+    units_empty = parse_source_units("pkg/empty.py", b"")
+    assert units_empty == []
+
+    classified = classify_changed_files(
+        [
+            ChangedFile(
+                path="src/new_auth.py",
+                previous_path="src/old_name.py",
+                status=FileChangeStatus.RENAMED,
+                added_lines=(1, 2),
+            )
+        ],
+        budget=BudgetSettings(),
+    )
+    assert len(classified) == 1
+    assert classified[0].file.previous_path == "src/old_name.py"
+    assert classified[0].is_security_sensitive is True
+    assert classified[0].skip_reason is None

@@ -19,6 +19,7 @@ dependencies = [
     "tree-sitter-python>=0.23",# Python grammar for tree-sitter unit extraction
     "fastapi>=0.111",          # [V1.1] Thin local webhook & read-only dashboard server
     "uvicorn>=0.30",           # [V1.1] ASGI runner for FastAPI
+    "defusedxml>=0.7",         # Safe XML parsing for Cppcheck XML reports
 ]
 
 [project.optional-dependencies]

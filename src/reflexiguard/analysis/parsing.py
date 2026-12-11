@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Sequence
 
 import tree_sitter
 import tree_sitter_python
 
+from reflexiguard.analysis.clike_parsing import extract_clike_units
 from reflexiguard.cache.keys import normalize_newlines, sha256_text
 from reflexiguard.core.models import ChangedUnit
 from reflexiguard.github.diff import infer_language
+
+
+def _load_optional_language(module_name: str) -> tree_sitter.Language | None:
+    try:
+        mod = importlib.import_module(module_name)
+        lang_fn = getattr(mod, "language", None)
+        if callable(lang_fn):
+            return tree_sitter.Language(lang_fn())
+    except Exception:
+        return None
+    return None
 
 
 class LanguageRegistry:
@@ -19,6 +32,14 @@ class LanguageRegistry:
         self._languages: dict[str, tree_sitter.Language] = {
             "python": tree_sitter.Language(tree_sitter_python.language()),
         }
+        for lang_name, mod_name in (
+            ("c", "tree_sitter_c"),
+            ("cpp", "tree_sitter_cpp"),
+            ("java", "tree_sitter_java"),
+        ):
+            loaded = _load_optional_language(mod_name)
+            if loaded is not None:
+                self._languages[lang_name] = loaded
 
     def register(self, name: str, language: tree_sitter.Language) -> None:
         """Register or override a Tree-sitter Language for a language name."""
@@ -148,31 +169,50 @@ def _extract_python_units(
             )
         )
 
-    # Fallback module-level unit if changed lines lie outside defs (e.g. module constants/imports)
+    # Fallback module-level unit(s) if non-blank changed lines lie outside defs (constants/imports)
     if changed_set:
         covered_lines = {ln for u in units for ln in u.changed_lines}
-        uncovered = tuple(sorted(changed_set - covered_lines))
+        covered_spans = sorted((u.line_start, u.line_end) for u in units)
+        uncovered = [
+            ln
+            for ln in sorted(changed_set - covered_lines)
+            if 1 <= ln <= len(text_lines) and text_lines[ln - 1].strip()
+        ]
         if uncovered:
-            line_start = uncovered[0]
-            line_end = uncovered[-1]
-            snippet = "\n".join(text_lines[line_start - 1 : line_end])
-            units.append(
-                ChangedUnit(
-                    unit_id=sha256_text(f"{file_path}:module:{line_start}:{line_end}")[:16],
-                    file_path=file_path,
-                    language="python",
-                    symbol_name=None,
-                    symbol_kind="module",
-                    line_start=line_start,
-                    line_end=line_end,
-                    changed_lines=uncovered,
-                    hunk_diff=patch_text,
-                    ast_sha256=_ast_fingerprint(tree.root_node, source_bytes)
-                    if not tree.root_node.has_error
-                    else None,
-                    content_sha256=sha256_text(normalize_newlines(snippet)),
-                )
+            groups: list[list[int]] = [[uncovered[0]]]
+            for ln in uncovered[1:]:
+                prev = groups[-1][-1]
+                # Split separate module-level blocks only when an extracted AST unit lies between
+                split_across_def = any(prev < s and e < ln for s, e in covered_spans)
+                if split_across_def:
+                    groups.append([ln])
+                else:
+                    groups[-1].append(ln)
+
+            module_ast_hash = (
+                _ast_fingerprint(tree.root_node, source_bytes)
+                if not tree.root_node.has_error
+                else None
             )
+            for group in groups:
+                line_start = group[0]
+                line_end = group[-1]
+                snippet = "\n".join(text_lines[line_start - 1 : line_end])
+                units.append(
+                    ChangedUnit(
+                        unit_id=sha256_text(f"{file_path}:module:{line_start}:{line_end}")[:16],
+                        file_path=file_path,
+                        language="python",
+                        symbol_name=None,
+                        symbol_kind="module",
+                        line_start=line_start,
+                        line_end=line_end,
+                        changed_lines=tuple(group),
+                        hunk_diff=patch_text,
+                        ast_sha256=module_ast_hash,
+                        content_sha256=sha256_text(normalize_newlines(snippet)),
+                    )
+                )
     return units
 
 
@@ -192,6 +232,17 @@ def parse_source_units(
 
     if resolved_lang == "python" and active_registry.supports("python"):
         units = _extract_python_units(file_path, source_bytes, changed_set, patch_text)
+        if units:
+            return units
+
+    if resolved_lang in {"c", "cpp", "java"}:
+        units = extract_clike_units(
+            file_path,
+            source_bytes,
+            language=resolved_lang,
+            changed_set=changed_set,
+            patch_text=patch_text,
+        )
         if units:
             return units
 

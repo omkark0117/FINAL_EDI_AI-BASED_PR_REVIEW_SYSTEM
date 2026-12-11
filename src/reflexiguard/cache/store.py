@@ -780,3 +780,527 @@ class SQLiteStore:
             "runs_count": runs_cnt,
             "deliveries_count": deliveries_cnt,
         }
+
+    # --- Rebuttal-to-Invariant Distillation (RID) persistence ---
+    def save_rebuttal(self, rebuttal: dict[str, Any]) -> None:
+        """Persist a captured developer rebuttal record."""
+        self._run_write(
+            lambda c: c.execute(
+                """
+                INSERT OR REPLACE INTO rebuttals(
+                    rebuttal_id, repo, pr_number, finding_fingerprint, rule_id,
+                    file_path, line_start, author, rebuttal_text, source, status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(rebuttal["rebuttal_id"]),
+                    str(rebuttal["repo"]),
+                    int(rebuttal["pr_number"]),
+                    str(rebuttal["finding_fingerprint"]),
+                    str(rebuttal["rule_id"]),
+                    str(rebuttal["file_path"]),
+                    int(rebuttal["line_start"]),
+                    str(rebuttal.get("author") or "developer"),
+                    str(rebuttal["rebuttal_text"]),
+                    str(rebuttal.get("source") or "dashboard"),
+                    str(rebuttal.get("status") or "distilled"),
+                    float(rebuttal.get("created_at") or self._clock()),
+                ),
+            )
+        )
+
+    def list_rebuttals(
+        self,
+        *,
+        repo: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List stored developer rebuttals ordered newest first."""
+        if repo is not None:
+            rows = self._run_read(
+                lambda c: c.execute(
+                    "SELECT * FROM rebuttals WHERE repo=? ORDER BY created_at DESC LIMIT ?",
+                    (repo, limit),
+                ).fetchall()
+            )
+        else:
+            rows = self._run_read(
+                lambda c: c.execute(
+                    "SELECT * FROM rebuttals ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            )
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    def _decode_invariant_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        try:
+            item["scope"] = json.loads(str(item.pop("scope_json", "{}")))
+        except json.JSONDecodeError:
+            item["scope"] = {}
+        try:
+            item["verification"] = json.loads(str(item.pop("verification_json", "{}")))
+        except json.JSONDecodeError:
+            item["verification"] = {}
+        raw_locs = item.pop("evidence_locations_json", "[]")
+        try:
+            parsed_locs = json.loads(str(raw_locs))
+            item["evidence_locations"] = parsed_locs if isinstance(parsed_locs, list) else []
+        except json.JSONDecodeError:
+            item["evidence_locations"] = []
+        item["revalidation_required"] = bool(item.get("revalidation_required", 0))
+        item.setdefault("language", "unknown")
+        item.setdefault("category", "security")
+        item.setdefault("evidence_fingerprint", "")
+        item.setdefault("verifier_version", "evpi-v1")
+        return item
+
+    @staticmethod
+    def _insert_audit_row(
+        conn: sqlite3.Connection,
+        *,
+        invariant_id: str,
+        repo: str,
+        pr_number: int,
+        event_type: str,
+        actor: str,
+        verification_status: str,
+        code_fingerprint: str,
+        commit_sha: str | None,
+        detail: str,
+        now: float,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO invariant_audit_log(
+                invariant_id, repo, pr_number, event_type, actor,
+                verification_status, code_fingerprint, commit_sha, detail, recorded_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                invariant_id,
+                repo,
+                pr_number,
+                event_type,
+                actor,
+                verification_status,
+                code_fingerprint,
+                commit_sha,
+                detail,
+                now,
+            ),
+        )
+
+    def upsert_project_invariant(self, invariant: dict[str, Any]) -> None:
+        """Insert or update a distilled project invariant."""
+        now = self._clock()
+        scope_json = json.dumps(invariant["scope"], sort_keys=True)
+        ver_dict = invariant["verification"]
+        ver_json = json.dumps(ver_dict, sort_keys=True)
+        locs_json = json.dumps(invariant.get("evidence_locations") or [], sort_keys=True)
+        inv_id = str(invariant["invariant_id"])
+        repo = str(invariant["repo"])
+        ver_status = str(
+            (ver_dict or {}).get("verification_status")
+            or ("VERIFIED" if (ver_dict or {}).get("passed") else "REJECTED")
+        )
+        ev_fp = str(invariant.get("evidence_fingerprint") or "")
+        commit_sha = (
+            str(invariant["source_commit_sha"]) if invariant.get("source_commit_sha") else None
+        )
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO project_invariants(
+                    invariant_id, repo, title, rationale, extracted_rule,
+                    source_rebuttal_id, source_finding_fingerprint, source_pr_number,
+                    source_author, scope_json, verification_json, status,
+                    approved_by, approved_at, expires_at, suppression_count,
+                    created_at, updated_at,
+                    language, category, source_finding_id, evidence_locations_json,
+                    evidence_fingerprint, source_commit_sha, verifier_version,
+                    last_validated_at, revalidation_required, invalidation_reason
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(invariant_id) DO UPDATE SET
+                    title=excluded.title,
+                    rationale=excluded.rationale,
+                    extracted_rule=excluded.extracted_rule,
+                    scope_json=excluded.scope_json,
+                    verification_json=excluded.verification_json,
+                    status=excluded.status,
+                    approved_by=excluded.approved_by,
+                    approved_at=excluded.approved_at,
+                    expires_at=excluded.expires_at,
+                    language=excluded.language,
+                    category=excluded.category,
+                    source_finding_id=excluded.source_finding_id,
+                    evidence_locations_json=excluded.evidence_locations_json,
+                    evidence_fingerprint=excluded.evidence_fingerprint,
+                    source_commit_sha=excluded.source_commit_sha,
+                    verifier_version=excluded.verifier_version,
+                    last_validated_at=excluded.last_validated_at,
+                    revalidation_required=excluded.revalidation_required,
+                    invalidation_reason=excluded.invalidation_reason,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    inv_id,
+                    repo,
+                    str(invariant["title"]),
+                    str(invariant["rationale"]),
+                    str(invariant["extracted_rule"]),
+                    str(invariant["source_rebuttal_id"]),
+                    str(invariant["source_finding_fingerprint"]),
+                    int(invariant["source_pr_number"]),
+                    str(invariant.get("source_author") or "developer"),
+                    scope_json,
+                    ver_json,
+                    str(invariant["status"]),
+                    invariant.get("approved_by"),
+                    invariant.get("approved_at"),
+                    invariant.get("expires_at"),
+                    int(invariant.get("suppression_count") or 0),
+                    float(invariant.get("created_at") or now),
+                    float(invariant.get("updated_at") or now),
+                    str(invariant.get("language") or "unknown"),
+                    str(invariant.get("category") or "security"),
+                    invariant.get("source_finding_id"),
+                    locs_json,
+                    ev_fp,
+                    commit_sha,
+                    str(invariant.get("verifier_version") or "evpi-v1"),
+                    invariant.get("last_validated_at"),
+                    1 if invariant.get("revalidation_required") else 0,
+                    invariant.get("invalidation_reason"),
+                ),
+            )
+            self._insert_audit_row(
+                conn,
+                invariant_id=inv_id,
+                repo=repo,
+                pr_number=int(invariant["source_pr_number"]),
+                event_type="verified" if ver_status == "VERIFIED" else "extracted",
+                actor=str(invariant.get("source_author") or "developer"),
+                verification_status=ver_status,
+                code_fingerprint=ev_fp,
+                commit_sha=commit_sha,
+                detail=str(invariant["extracted_rule"])[:400],
+                now=now,
+            )
+
+        self._run_write(_tx)
+
+    def get_project_invariant(self, invariant_id: str) -> dict[str, Any] | None:
+        """Fetch one invariant by ID, decoding JSON scope and verification payloads."""
+        row = self._run_read(
+            lambda c: c.execute(
+                "SELECT * FROM project_invariants WHERE invariant_id=?",
+                (invariant_id,),
+            ).fetchone()
+        )
+        return self._decode_invariant_row(row) if row is not None else None
+
+    def list_project_invariants(
+        self,
+        *,
+        repo: str | None = None,
+        status: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """List project invariants filtered optionally by repository and status."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if repo is not None:
+            clauses.append("repo=?")
+            params.append(repo)
+        if status is not None:
+            clauses.append("status=?")
+            params.append(status)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM project_invariants {where_sql} ORDER BY updated_at DESC LIMIT ?"
+        params.append(limit)
+        rows = self._run_read(lambda c: c.execute(sql, tuple(params)).fetchall())
+        return [self._decode_invariant_row(r) for r in rows]
+
+    def update_project_invariant_status(
+        self,
+        invariant_id: str,
+        *,
+        status: str,
+        approved_by: str | None = None,
+        expires_at: float | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Approve, reject, revoke, or expire a persisted project invariant."""
+        now = self._clock()
+        approved_at = now if status == "active" else None
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            existing_row = conn.execute(
+                "SELECT * FROM project_invariants WHERE invariant_id=?",
+                (invariant_id,),
+            ).fetchone()
+            if existing_row is None:
+                return None
+            existing = self._decode_invariant_row(existing_row)
+            ver = existing.get("verification") or {}
+            ver_status = str(ver.get("verification_status") or "REJECTED")
+            if status == "active" and (not ver.get("passed") or ver_status != "VERIFIED"):
+                raise ValueError(
+                    f"Cannot activate invariant `{invariant_id}`: verification status is "
+                    f"`{ver_status}`, not `VERIFIED`."
+                )
+
+            conn.execute(
+                """
+                UPDATE project_invariants
+                SET status=?,
+                    approved_by=COALESCE(?, approved_by),
+                    approved_at=COALESCE(?, approved_at),
+                    expires_at=COALESCE(?, expires_at),
+                    revalidation_required=CASE
+                        WHEN ?='active' THEN 0 ELSE revalidation_required
+                    END,
+                    invalidation_reason=CASE
+                        WHEN ?='active' THEN NULL ELSE COALESCE(?, invalidation_reason)
+                    END,
+                    last_validated_at=CASE
+                        WHEN ?='active' THEN COALESCE(last_validated_at, ?) ELSE last_validated_at
+                    END,
+                    updated_at=?
+                WHERE invariant_id=?
+                """,
+                (
+                    status,
+                    approved_by,
+                    approved_at,
+                    expires_at,
+                    status,
+                    status,
+                    reason,
+                    status,
+                    now,
+                    now,
+                    invariant_id,
+                ),
+            )
+            ev_name = "approved" if status == "active" else status
+            self._insert_audit_row(
+                conn,
+                invariant_id=invariant_id,
+                repo=str(existing.get("repo") or ""),
+                pr_number=int(existing.get("source_pr_number") or 0),
+                event_type=ev_name,
+                actor=str(approved_by or "developer"),
+                verification_status=ver_status,
+                code_fingerprint=str(existing.get("evidence_fingerprint") or ""),
+                commit_sha=existing.get("source_commit_sha"),
+                detail=reason or f"Lifecycle status updated to {status}.",
+                now=now,
+            )
+            row = conn.execute(
+                "SELECT * FROM project_invariants WHERE invariant_id=?",
+                (invariant_id,),
+            ).fetchone()
+            return self._decode_invariant_row(row) if row is not None else None
+
+        updated: dict[str, Any] | None = self._run_write(_tx)
+        return updated
+
+    def mark_invariant_revalidation_failed(
+        self,
+        *,
+        invariant_id: str,
+        repo: str,
+        pr_number: int,
+        verification_status: str,
+        reason: str,
+        code_fingerprint: str = "",
+        commit_sha: str | None = None,
+    ) -> None:
+        """Flag an invariant as needing revalidation and write an audit log entry."""
+        now = self._clock()
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                UPDATE project_invariants
+                SET revalidation_required = 1,
+                    invalidation_reason = ?,
+                    updated_at = ?
+                WHERE invariant_id = ?
+                """,
+                (reason, now, invariant_id),
+            )
+            self._insert_audit_row(
+                conn,
+                invariant_id=invariant_id,
+                repo=repo,
+                pr_number=pr_number,
+                event_type="revalidation_failed",
+                actor="evpi-enforcer",
+                verification_status=verification_status,
+                code_fingerprint=code_fingerprint,
+                commit_sha=commit_sha,
+                detail=reason,
+                now=now,
+            )
+
+        self._run_write(_tx)
+
+    def record_invariant_audit(
+        self,
+        *,
+        invariant_id: str,
+        repo: str,
+        event_type: str,
+        pr_number: int = 0,
+        actor: str = "system",
+        verification_status: str = "",
+        code_fingerprint: str = "",
+        commit_sha: str | None = None,
+        detail: str = "",
+    ) -> None:
+        """Append an explicit lifecycle/audit row for a project invariant."""
+        now = self._clock()
+        self._run_write(
+            lambda c: self._insert_audit_row(
+                c,
+                invariant_id=invariant_id,
+                repo=repo,
+                pr_number=pr_number,
+                event_type=event_type,
+                actor=actor,
+                verification_status=verification_status,
+                code_fingerprint=code_fingerprint,
+                commit_sha=commit_sha,
+                detail=detail,
+                now=now,
+            )
+        )
+
+    def list_invariant_audit_log(
+        self,
+        *,
+        invariant_id: str | None = None,
+        repo: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Query ordered invariant lifecycle audit entries."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if invariant_id is not None:
+            clauses.append("invariant_id=?")
+            params.append(invariant_id)
+        if repo is not None:
+            clauses.append("repo=?")
+            params.append(repo)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT * FROM invariant_audit_log {where_sql} "
+            "ORDER BY recorded_at DESC, id DESC LIMIT ?"
+        )
+        params.append(limit)
+        rows = self._run_read(lambda c: c.execute(sql, tuple(params)).fetchall())
+        return [dict(r) for r in rows]
+
+    def record_invariant_suppression(
+        self,
+        *,
+        run_id: str,
+        repo: str,
+        pr_number: int,
+        invariant_id: str,
+        finding_fingerprint: str,
+        rule_id: str,
+        file_path: str,
+        line_start: int,
+        reason: str,
+        verification_status: str = "VERIFIED",
+        code_fingerprint: str = "",
+        source_commit_sha: str | None = None,
+    ) -> None:
+        """Record a suppression audit event and increment the invariant counter."""
+        now = self._clock()
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO invariant_suppressions(
+                    run_id, repo, pr_number, invariant_id, finding_fingerprint,
+                    rule_id, file_path, line_start, reason,
+                    verification_status, code_fingerprint, source_commit_sha, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    repo,
+                    pr_number,
+                    invariant_id,
+                    finding_fingerprint,
+                    rule_id,
+                    file_path,
+                    line_start,
+                    reason,
+                    verification_status,
+                    code_fingerprint,
+                    source_commit_sha,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE project_invariants
+                SET suppression_count = suppression_count + 1,
+                    last_validated_at = ?,
+                    revalidation_required = 0,
+                    invalidation_reason = NULL,
+                    updated_at = ?
+                WHERE invariant_id = ?
+                """,
+                (now, now, invariant_id),
+            )
+            self._insert_audit_row(
+                conn,
+                invariant_id=invariant_id,
+                repo=repo,
+                pr_number=pr_number,
+                event_type="suppressed",
+                actor="evpi-enforcer",
+                verification_status=verification_status,
+                code_fingerprint=code_fingerprint,
+                commit_sha=source_commit_sha,
+                detail=f"{file_path}:{line_start} ({rule_id}) — {reason}",
+                now=now,
+            )
+
+        self._run_write(_tx)
+
+    def list_invariant_suppressions(
+        self,
+        *,
+        run_id: str | None = None,
+        repo: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Query recorded invariant suppression audit rows."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id=?")
+            params.append(run_id)
+        if repo is not None:
+            clauses.append("repo=?")
+            params.append(repo)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM invariant_suppressions {where_sql} ORDER BY recorded_at DESC LIMIT ?"
+        params.append(limit)
+        rows = self._run_read(lambda c: c.execute(sql, tuple(params)).fetchall())
+        return [dict(r) for r in rows]

@@ -282,6 +282,7 @@ class ReviewResult(BaseModel):
     decisions: tuple[DecisionRecord, ...] = ()
     escalated_to_human: bool = False
     escalation_reasons: tuple[str, ...] = ()
+    category_selection: dict[str, Any] | None = None
 
 
 __all__ = [

@@ -73,6 +73,9 @@ class LLMSettings(BaseModel):
     num_ctx: int = Field(default=4096, ge=1024, le=32768)
     num_predict: int = Field(default=300, ge=32, le=2048)
     a3_num_predict: int = Field(default=500, ge=64, le=2048)
+    truncation_retry_enabled: bool = True
+    truncation_max_retries: int = Field(default=1, ge=0, le=1)
+    truncation_retry_num_predict: int = Field(default=600, ge=64, le=1024)
     num_thread: int = Field(default=8, ge=1, le=32)
     temperature: float = Field(default=0.0, ge=0.0, le=1.0)
     seed: int = Field(default=42, ge=0)
@@ -88,9 +91,14 @@ class LLMSettings(BaseModel):
 
     @model_validator(mode="after")
     def _validate_ctx(self) -> LLMSettings:
-        if self.num_predict >= self.num_ctx or self.a3_num_predict >= self.num_ctx:
+        if (
+            self.num_predict >= self.num_ctx
+            or self.a3_num_predict >= self.num_ctx
+            or self.truncation_retry_num_predict >= self.num_ctx
+        ):
             raise ValueError(
-                "num_predict and a3_num_predict must be strictly smaller than num_ctx."
+                "num_predict, a3_num_predict, and truncation_retry_num_predict "
+                "must be strictly smaller than num_ctx."
             )
         return self
 
@@ -110,6 +118,7 @@ class BudgetSettings(BaseModel):
     max_findings_per_unit: int = Field(default=3, ge=1, le=20)
     a2_prompt_token_cap: int = Field(default=1200, ge=256, le=8192)
     a3_prompt_token_cap: int = Field(default=3000, ge=512, le=16384)
+    enable_clang_tidy: bool = False
 
 
 class StorageSettings(BaseModel):
@@ -135,6 +144,10 @@ class GitHubSettings(BaseModel):
     per_run_api_budget: int = Field(default=100, ge=5, le=2000)
     webhook_secret: SecretStr | None = None
     webhook_secret_env: str = Field(default="GITHUB_WEBHOOK_SECRET", min_length=1)
+    review_posting_mode: Literal["comment_only", "policy_auto", "manual_only"] = "comment_only"
+    allow_auto_approve: bool = False
+    block_on_severities: tuple[str, ...] = ("CRITICAL", "HIGH")
+    block_on_escalation: bool = False
 
     def resolve_webhook_secret(self) -> str | None:
         """Return configured webhook secret from SecretStr or environment variable."""
@@ -170,6 +183,20 @@ class ShipSettings(BaseModel):
     coverage_min_critical: float = Field(default=90.0, ge=0.0, le=100.0)
 
 
+class CategoryPrioritySettings(BaseModel):
+    """User-configured relative priorities (0-100) for review category selection."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # Security stays bounded >= 50 so deterministic security checks are never suppressed.
+    security: int = Field(default=100, ge=50, le=100)
+    bug: int = Field(default=85, ge=0, le=100)
+    performance: int = Field(default=70, ge=0, le=100)
+    maintainability: int = Field(default=60, ge=0, le=100)
+    code_quality: int = Field(default=55, ge=0, le=100)
+    testing: int = Field(default=45, ge=0, le=100)
+
+
 class PolicySettings(BaseModel):
     """Cost-aware VOI escalation policy configuration."""
 
@@ -183,6 +210,7 @@ class PolicySettings(BaseModel):
     uncertain_prob_low: float = Field(default=0.35, ge=0.0, le=1.0)
     uncertain_prob_high: float = Field(default=0.65, ge=0.0, le=1.0)
     exploration_epsilon: float = Field(default=0.0, ge=0.0, le=0.25)
+    category_priorities: CategoryPrioritySettings = Field(default_factory=CategoryPrioritySettings)
 
     @model_validator(mode="after")
     def _validate_uncertainty_band(self) -> PolicySettings:

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Protocol
 
 import psutil
 
-from reflexiguard.config.settings import TimeoutProfile
+from reflexiguard.config.timeouts import TimeoutProfile
 from reflexiguard.core.deadline import Deadline
 from reflexiguard.core.models import (
     AdmissionDecision,

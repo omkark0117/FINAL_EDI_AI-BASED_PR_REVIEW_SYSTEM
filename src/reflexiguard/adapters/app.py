@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi import FastAPI
 
 from reflexiguard.adapters.dashboard import create_dashboard_router
+from reflexiguard.adapters.dashboard_api import create_dashboard_api_router
 from reflexiguard.adapters.webhook import WebhookReviewService, create_webhook_router
 from reflexiguard.analysis.scanners import DeterministicScanner
 from reflexiguard.cache.store import SQLiteStore
@@ -84,6 +85,7 @@ def create_app(
     fastapi_app.state.llm_provider = llm_provider
 
     fastapi_app.include_router(create_webhook_router())
+    fastapi_app.include_router(create_dashboard_api_router())
     fastapi_app.include_router(create_dashboard_router())
     return fastapi_app
 

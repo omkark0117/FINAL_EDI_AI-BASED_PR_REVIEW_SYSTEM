@@ -12,18 +12,32 @@
 - **Post-Phase 7 Hardening Fix (Working Tree):**
   - Fixed `validation/dedupe.py` best-match attribution & cross-defect merge guard, plus UTF-8 BOM handling across `SafeWorkdir.write_file`, `StaticAnalysisPipeline`, and `validation/fingerprint.py:normalize_evidence` (preventing both `radon_file_parse_error` and stale BOM-cached `BANDIT:B403` evidence drops) following real GitHub PR #1 testing (`maham04n-cyb/codealpha_Secure-Coding-Review`).
   - Fixed A2/A3 LLM scheduler bounded producer-consumer backpressure (`resources/scheduler.py`, `core/llm_stage.py`) so PRs exceeding `llm_queue_maxsize=4` stream all eligible units sequentially/boundedly without dropping units #5+, while preserving queue cap, priority order, RAM admission, deadline, duplicate prevention, and cancellation cleanup; documented conservative Bandit `LOW` subprocess hygiene policy (`B404`/`B603`/`B607`) vs confirmed `HIGH`/`CRITICAL` detections following PR #3 clean-code evaluation.
+- **V2 Enhancement Roadmap — Phase 1 (GitHub PR Review Comments & Final Status):**
+  - Implemented unified Security vs General Code Quality presentation (`validation/presentation.py`), safe `ReviewPostingPolicy` (`config/settings.py`), diff-line & multiline inline review comments with summary fallback and `422` retry fallback (`github/publisher.py`, `core/orchestrator.py`), session/CSRF-protected `POST /api/dashboard/reviews/{run_id}/publish` (`adapters/dashboard_api.py`), and **"Post Review to GitHub"** dashboard controls (`frontend/src/pages/ReviewDetailsPage.tsx`, `src/reflexiguard/adapters/web/`, `tests/test_phase1_pr_publishing.py`).
+- **V2 Enhancement Roadmap — Phase 2 (Multi-Language C, C++, and Java Support):**
+  - Extended file classification & language detection for C, C++, and Java plus non-executing build manifests (`github/diff.py`, `analysis/incremental.py`), added comment-aware lexical/brace-scope unit extraction & token hashing (`analysis/clike_parsing.py`, optional grammar registry prep in `analysis/parsing.py` — full Tree-sitter grammars for C/C++/Java are not installed), integrated external `Cppcheck 2.22.0` (`analysis/scanners/cppcheck_scanner.py`) plus custom built-in lexical/pattern scanners `CCppStaticScanner` and `JavaStaticScanner` (`analysis/scanners/{c_cpp_scanner,java_scanner}.py`; no external Java static tool such as SpotBugs/PMD/Semgrep is currently integrated), wired `core/pipeline.py` & `validation/presentation.py`, and verified end-to-end (`tests/test_phase2_multilang.py`).
+- **V2 Enhancement Roadmap — Phase 3 (Rebuttal-to-Invariant Distillation / RID):**
+  - Implemented `src/reflexiguard/rid/` (`models`, `distiller`, `verifier`, `enforcer`, `service`), SQLite `SCHEMA_VERSION = 3` tables (`rebuttals`, `project_invariants`, `invariant_suppressions`), GitHub PR review-comment rebuttal webhook ingestion (`adapters/webhook.py`), `ReviewOrchestrator` enforcement (`core/orchestrator.py`), dashboard approval/revocation APIs & UI (`adapters/dashboard_api.py`, `InvariantPanel.tsx`, `FindingCard.tsx`), CLI `invariants` commands (`adapters/cli.py`), and `tests/test_phase3_rid.py`.
+- **V2 Enhancement Roadmap — Phase 4 (Time- & Resource-Aware Review Category Selection):**
+  - Implemented `CategoryPrioritySettings` (`config/settings.py`) and `src/reflexiguard/policy/categories.py` (`plan_review_categories`, `finalize_category_statuses`) driving category scheduling/deferral from deadline, PR size, RAM availability, `LLMTimeEstimator`, VOI decisions, and configured priorities while unconditionally preserving deterministic security (`include_test_suggestions` gating in `core/llm_stage.py`, integration in `core/orchestrator.py`, summary tables in `github/publisher.py`, and UI coverage panel in `ReviewDetailsPage.tsx`).
+- **V2 Enhancement Roadmap — Phase 5 (Structured & Professional Findings):**
+  - Unified structured finding presentation (`validation/presentation.py`, `core/orchestrator.py`, `adapters/dashboard_api.py`, `github/publisher.py`, `FindingCard.tsx`, `FindingsPage.tsx`) featuring Security vs General Code Quality domains, exact line-numbered highlighted code context (`context_lines`), GitHub blob links, validation/stage traceability, and truthful RID invariant linkage without fabricating CWE or confidence scores.
+- **V2 Enhancement Roadmap — Phase 6 (Dashboard Cleanup & Branding):**
+  - Removed the `"Welcome to ReflexiGuard"` hero banner (`OverviewPage.tsx`) and enforced exact `ReflexiGuard` HTML/SPA titles, web manifest, and favicon (`index.html`, `App.tsx`, `public/{manifest.webmanifest,favicon.svg}`, `adapters/dashboard.py`, rebuilt `adapters/web/`, verified in `tests/test_phase4_5_6.py`).
+- **C++ Static Analysis Accuracy, Optional Clang-Tidy & 3-Domain Finding Classification Fix (Working Tree):**
+  - Added C++ provable division-by-zero (`CCPP:DIV_BY_ZERO`) & polymorphic missing-virtual-destructor (`CCPP:MISSING_VIRTUAL_DESTRUCTOR`) analyzers (`analysis/scanners/cpp_checks.py`), secondary `<location>` trace capture & accurate rule categorization in `CppcheckScanner`, optional non-executing `ClangTidyScanner` (`analysis/scanners/clang_tidy_scanner.py`), 3-domain finding classification (`Security`, `Correctness & Bugs`, `General Code Quality`) across backend, GitHub publisher, and frontend UI (`rebuilt adapters/web/`), and regression suite `tests/test_cpp_accuracy_and_classification.py` with fixtures `tests/fixtures/{cpp_known_issues,cpp_clean_comparison}.cpp`.
+- **Evidence-Verified Project Invariant Engine / EVPI (Working Tree):**
+  - Extended `src/reflexiguard/rid/` with `VerificationOutcome` (`VERIFIED`/`REJECTED`/`INCONCLUSIVE`/`UNSUPPORTED`), `PredicateType` DSL, Python AST (`python_verifier.py`), C/C++ structural (`ccpp_verifier.py`), and Java structural (`java_verifier.py`) verifiers, cross-language isolation & live fail-open change revalidation (`enforcer.py`, `service.py`), SQLite `SCHEMA_VERSION = 4` audit log & v3->v4 migration (`cache/migrations/__init__.py`, `cache/store.py`), dashboard EVPI approval/evidence/audit UI (`InvariantPanel.tsx`, `ReviewDetailsPage.tsx`, `adapters/dashboard_api.py`), and `tests/test_evpi_engine.py`.
 
 ## Current Status & Boundaries
-- Active branch: `v2/dev` @ `0ae4189` with uncommitted dedupe + BOM fixes pending user review (do not commit or push without explicit approval).
+- Active branch: `v2/dev` with Phases 1–6 implemented and verified in the local working tree (uncommitted/unpushed pending user review).
 - Do **not** merge into `main`. Do **not** modify `C:\Users\DELL\ReflexiCode-Guard` (external V1 reference).
 - `benchmarks/dataset` `sealed_test` split remains untouched and isolated.
 
 ## Next Authorized Work
-- **Commit / Push Bug Fixes (Only After User Approval):**
-  - Run `.\.venv\Scripts\python.exe scripts\ship.py --phase 7 --message "fix(validation): prevent greedy security dedupe misattribution and strip UTF-8 BOM for radon" --confirm-commit --confirm-push` once explicitly approved.
-- **Post-Release / V1.1 Operational Milestones:**
-  - Collect `>= 200` sanitized historical review outcomes to graduate `params.json` from `COLD_START` to `TRAINED`.
-  - When separately authorized, perform live GitHub PR webhook verification using `$env:GITHUB_TOKEN` + `$env:GITHUB_WEBHOOK_SECRET` via `smee.io` or `ngrok`.
+- **Ready for User Review / Commit Approval:**
+  - All 6 roadmap phases (1–6) are implemented and verified locally (`ruff`, `mypy`, `pytest --cov`, `vite build`, and `scripts/ship.py --phase 7` dry run).
+  - Do not commit or push until explicitly instructed by the user.
 
 ## Standing Verification Checklist
 - Run `.\.venv\Scripts\python.exe scripts\ship.py --phase 7 --message "feat(phase7): ..."` before requesting commit approval.

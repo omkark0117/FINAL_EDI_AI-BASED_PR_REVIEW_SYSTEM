@@ -84,6 +84,9 @@ _DEPENDENCY_MANIFEST_NAMES = frozenset(
         "gemfile",
         "gemfile.lock",
         "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "cmakelists.txt",
     }
 )
 
@@ -348,6 +351,8 @@ def classify_changed_files(
             priority += 40
         if language == "python":
             priority += 25
+        elif language in {"c", "cpp", "java"}:
+            priority += 20
         elif language != "unknown":
             priority += 10
         if item.added_lines:

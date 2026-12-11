@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -45,17 +45,29 @@ from reflexiguard.core.models import (
 from reflexiguard.core.pipeline import StaticAnalysisPipeline, StaticPipelineOutput
 from reflexiguard.core.policy_stage import run_policy_routing_stage
 from reflexiguard.github.client import GitHubClient
-from reflexiguard.github.diff import parse_unified_diff, summarize_file_patch
-from reflexiguard.github.publisher import PublishSummary, ReviewPublisher
+from reflexiguard.github.diff import ParsedFileDiff, parse_unified_diff, summarize_file_patch
+from reflexiguard.github.publisher import PublishSummary, ReviewPostingPolicy, ReviewPublisher
+from reflexiguard.llm.estimator import LLMTimeEstimator
 from reflexiguard.llm.ollama import OllamaProvider
 from reflexiguard.llm.provider import LLMProvider
 from reflexiguard.obs.logging import StructuredLogger
 from reflexiguard.obs.metrics import MetricsCollector
 from reflexiguard.obs.report import write_perf_report
+from reflexiguard.policy.categories import (
+    CategorySelectionPlan,
+    finalize_category_statuses,
+    plan_review_categories,
+)
 from reflexiguard.resources.manager import ResourceManager
 from reflexiguard.resources.scheduler import PriorityTaskScheduler
+from reflexiguard.rid import (
+    RevalidationFailureRecord,
+    SuppressionRecord,
+    enforce_stored_invariants,
+)
 from reflexiguard.validation.dedupe import deduplicate_findings
 from reflexiguard.validation.findings import redact_secret_text
+from reflexiguard.validation.presentation import extract_code_context
 
 
 def _status_from_gh_file(raw_status: str) -> FileChangeStatus:
@@ -419,6 +431,7 @@ class ReviewOrchestrator:
         static_findings: tuple[Finding, ...],
         provider: LLMProvider,
         deadline: Deadline,
+        include_test_suggestions: bool = True,
     ) -> LLMPipelineOutput:
         return await run_llm_review_stage(
             arm=arm,
@@ -435,6 +448,7 @@ class ReviewOrchestrator:
             scheduler=self._scheduler,
             symbol_index=self._symbol_index,
             deadline=deadline,
+            include_test_suggestions=include_test_suggestions,
         )
 
     async def _execute_policy_and_llm_stages(
@@ -461,6 +475,7 @@ class ReviewOrchestrator:
         list[DecisionRecord],
         bool,
         list[str],
+        CategorySelectionPlan,
     ]:
         stages: list[StageResult] = []
         skipped: list[SkippedTask] = []
@@ -474,8 +489,40 @@ class ReviewOrchestrator:
         escalated_to_human = False
         escalation_reasons: list[str] = []
 
+        sample = self._resources.sample_once()
+        estimator = LLMTimeEstimator(settings=self._settings.llm, store=self._store)
+        est_a2 = max(
+            1.0,
+            estimator.estimate_latency(
+                model=self._settings.llm.model,
+                prompt_tokens=600,
+                expected_output_tokens=300,
+            ).total_sec,
+        )
+        est_a3 = max(
+            1.0,
+            estimator.estimate_latency(
+                model=self._settings.llm.deep_model or self._settings.llm.model,
+                prompt_tokens=1600,
+                expected_output_tokens=500,
+            ).total_sec,
+        )
+
         need_provider = route_with_policy or arm in (Arm.A2_LIGHT, Arm.A3_DEEP)
         if not need_provider:
+            plan = plan_review_categories(
+                classifications=classifications,
+                static_findings=output.deduped_findings,
+                units_by_file=output.units_by_file,
+                decisions=(),
+                settings=self._settings,
+                remaining_budget_sec=deadline.remaining(),
+                resource_sample=sample,
+                llm_enabled=False,
+                llm_available=False,
+                est_a2_cost_sec=est_a2,
+                est_a3_cost_sec=est_a3,
+            )
             return (
                 stages,
                 skipped,
@@ -488,6 +535,7 @@ class ReviewOrchestrator:
                 decisions,
                 escalated_to_human,
                 escalation_reasons,
+                plan,
             )
 
         changed_by_path: dict[str, ChangedFile] = {c.file.path: c.file for c in classifications}
@@ -503,6 +551,8 @@ class ReviewOrchestrator:
             logger=logger,
         )
         owns_provider = self._llm_provider is None
+        llm_available = True
+        category_plan: CategorySelectionPlan | None = None
         try:
             arm_batches: list[tuple[Arm, dict[str, list[ChangedUnit]]]] = []
             if route_with_policy:
@@ -526,12 +576,30 @@ class ReviewOrchestrator:
                 decisions.extend(policy_out.decisions)
                 escalated_to_human = policy_out.escalated_to_human
                 escalation_reasons.extend(policy_out.escalation_reasons)
+                llm_available = not any(
+                    "unavailable" in r.lower() or "unreachable" in r.lower()
+                    for r in policy_out.partial_reasons
+                )
                 if policy_out.a2_units_by_file:
                     arm_batches.append((Arm.A2_LIGHT, policy_out.a2_units_by_file))
                 if policy_out.a3_units_by_file:
                     arm_batches.append((Arm.A3_DEEP, policy_out.a3_units_by_file))
             elif arm in (Arm.A2_LIGHT, Arm.A3_DEEP):
                 arm_batches.append((arm, output.units_by_file))
+
+            category_plan = plan_review_categories(
+                classifications=classifications,
+                static_findings=output.deduped_findings,
+                units_by_file=output.units_by_file,
+                decisions=decisions,
+                settings=self._settings,
+                remaining_budget_sec=deadline.remaining(),
+                resource_sample=self._resources.sample_once(),
+                llm_enabled=True,
+                llm_available=llm_available,
+                est_a2_cost_sec=est_a2,
+                est_a3_cost_sec=est_a3,
+            )
 
             for target_arm, batch_units in arm_batches:
                 llm_out = await self._run_llm_arm_subset(
@@ -544,6 +612,7 @@ class ReviewOrchestrator:
                     static_findings=output.deduped_findings,
                     provider=provider,
                     deadline=deadline,
+                    include_test_suggestions=category_plan.include_llm_testing,
                 )
                 stages.extend(llm_out.stage_results)
                 skipped.extend(llm_out.skipped_tasks)
@@ -557,6 +626,7 @@ class ReviewOrchestrator:
             if owns_provider:
                 await provider.aclose()
 
+        assert category_plan is not None
         return (
             stages,
             skipped,
@@ -569,6 +639,7 @@ class ReviewOrchestrator:
             decisions,
             escalated_to_human,
             escalation_reasons,
+            category_plan,
         )
 
     async def _publish_safely(
@@ -576,6 +647,7 @@ class ReviewOrchestrator:
         *,
         preliminary: ReviewResult,
         inline_candidates: tuple[Finding, ...],
+        patches_by_path: Mapping[str, str] | None = None,
         client: GitHubClient | None,
         dry_run: bool,
         arm: Arm,
@@ -602,17 +674,45 @@ class ReviewOrchestrator:
             )
             return summary, stage
 
+        posting_policy = ReviewPostingPolicy(
+            mode=self._settings.github.review_posting_mode,
+            allow_auto_approve=self._settings.github.allow_auto_approve,
+            block_on_severities=self._settings.github.block_on_severities,
+            block_on_escalation=self._settings.github.block_on_escalation,
+        )
         publisher = ReviewPublisher(
             client=client,
             store=self._store,
             dry_run=dry_run,
             escalation_label=self._settings.github.escalation_label,
             fallback_reviewers=self._settings.github.codeowners_fallback,
+            posting_policy=posting_policy,
         )
+        diff_files: list[ParsedFileDiff] = []
+        if patches_by_path:
+            for fc in preliminary.pr.files:
+                raw_patch = patches_by_path.get(fc.path, "")
+                if not raw_patch:
+                    continue
+                ps = summarize_file_patch(raw_patch)
+                diff_files.append(
+                    ParsedFileDiff(
+                        path=fc.path,
+                        previous_path=fc.previous_path,
+                        status=fc.status,
+                        hunks=ps.hunks,
+                        added_lines=ps.added_lines,
+                        deleted_lines=ps.deleted_lines,
+                        patch_text=raw_patch,
+                    )
+                )
+
         try:
             summary = await publisher.publish(
                 preliminary,
                 inline_candidates=inline_candidates,
+                diff_files=diff_files or None,
+                posting_policy=posting_policy,
                 deadline=deadline,
             )
             if summary.escalation_errors:
@@ -656,15 +756,24 @@ class ReviewOrchestrator:
         final_result: ReviewResult,
         arm_label: str,
         pub_summary: PublishSummary,
+        suppressed_invariants: Sequence[SuppressionRecord] = (),
+        revalidation_failures: Sequence[RevalidationFailureRecord] = (),
+        file_lines_by_path: Mapping[str, Sequence[str]] | None = None,
+        category_selection: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         sev_counts = Counter(f.severity.value for f in final_result.findings)
         arm_dist = Counter(d.chosen_arm.value for d in final_result.decisions)
         if not arm_dist:
             arm_dist[arm_label] = 1
+        lines_lookup = file_lines_by_path or {}
         findings_preview = [
             {
                 "fingerprint": f.fingerprint,
                 "source": f.source.value,
+                "stage": f.trace.stage,
+                "model": f.trace.model,
+                "cache_hit": f.trace.cache_hit,
+                "validation_status": "validated",
                 "rule_id": f.rule_id,
                 "category": f.category,
                 "severity": f.severity.value,
@@ -672,10 +781,37 @@ class ReviewOrchestrator:
                 "file": f.file,
                 "line_start": f.line_start,
                 "line_end": f.line_end,
+                "cwe": f.cwe,
+                "evidence": redact_secret_text(f.evidence)[:200],
                 "message": redact_secret_text(f.message)[:240],
+                "suggested_fix": redact_secret_text(f.suggested_fix)[:320],
+                "context_lines": extract_code_context(
+                    lines_lookup.get(f.file, ()),
+                    line_start=f.line_start,
+                    line_end=f.line_end,
+                ),
             }
             for f in final_result.findings[:50]
         ]
+        files_reviewed = [
+            {
+                "path": fc.path,
+                "status": fc.status.value,
+                "language": fc.language,
+                "skip_reason": fc.skip_reason,
+            }
+            for fc in final_result.pr.files[:100]
+        ]
+        # Store bounded, secret-redacted source previews for files with findings so RID can inspect
+        # enclosing functions and call sites even across restarts without calling GitHub again.
+        finding_files = list(dict.fromkeys(f.file for f in final_result.findings[:50]))
+        file_sources_preview: dict[str, list[str]] = {}
+        for fpath in finding_files[:25]:
+            raw_lines = lines_lookup.get(fpath)
+            if raw_lines:
+                file_sources_preview[fpath] = [
+                    redact_secret_text(str(ln)).rstrip("\r\n")[:240] for ln in raw_lines[:250]
+                ]
         return {
             "findings": len(final_result.findings),
             "dropped": final_result.dropped_findings,
@@ -683,16 +819,36 @@ class ReviewOrchestrator:
             "arm_distribution": dict(sorted(arm_dist.items())),
             "severity_counts": dict(sorted(sev_counts.items())),
             "findings_preview": findings_preview,
+            "files_reviewed": files_reviewed,
+            "file_sources_preview": file_sources_preview,
             "escalated_to_human": final_result.escalated_to_human,
             "escalation_reasons": list(final_result.escalation_reasons),
             "escalation_attempted": pub_summary.escalation_attempted,
             "escalation_succeeded": pub_summary.escalation_succeeded,
             "escalation_errors": list(pub_summary.escalation_errors),
             "published_inline": pub_summary.published_inline,
+            "failed_inline": pub_summary.failed_inline,
+            "summary_only_count": pub_summary.summary_only_count,
             "summary_action": pub_summary.summary_action,
+            "review_event": pub_summary.review_event,
+            "review_action": pub_summary.review_action,
+            "review_id": pub_summary.review_id,
+            "review_url": pub_summary.review_url,
             "decisions_count": len(final_result.decisions),
+            "suppressed_by_invariants": len(suppressed_invariants),
+            "invariant_suppressions": [
+                s.model_dump(mode="json") for s in suppressed_invariants[:50]
+            ],
+            "invariant_revalidation_failures": [
+                r.model_dump(mode="json") for r in revalidation_failures[:50]
+            ],
             "partial_reasons": list(final_result.partial_reasons),
             "timings": dict(final_result.timings),
+            "category_selection": (
+                category_selection
+                if category_selection is not None
+                else final_result.category_selection
+            ),
         }
 
     async def _run_pipeline_and_finalize(
@@ -771,6 +927,7 @@ class ReviewOrchestrator:
             decisions,
             escalated_to_human,
             escalation_reasons,
+            category_plan,
         ) = await self._execute_policy_and_llm_stages(
             pr_ctx=pr_ctx,
             classifications=classifications,
@@ -788,6 +945,32 @@ class ReviewOrchestrator:
 
         combined_findings = deduplicate_findings([*output.deduped_findings, *dyn_findings])
         combined_inline = deduplicate_findings([*output.inline_candidates, *dyn_inline])
+        file_lines_by_path = {
+            p: raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").split("\n")
+            for p, raw in file_bytes_by_path.items()
+        }
+        revalidation_failures: list[RevalidationFailureRecord] = []
+        combined_findings, combined_inline, suppressed_invs = enforce_stored_invariants(
+            self._store,
+            run_id=run_id,
+            repo=repo_slug,
+            pr_number=pr_ctx.pr_number,
+            findings=combined_findings,
+            inline_candidates=combined_inline,
+            file_lines_by_path=file_lines_by_path,
+            units_by_file=output.units_by_file,
+            source_commit_sha=pr_ctx.head_sha,
+            revalidation_failures_out=revalidation_failures,
+        )
+        final_cat_plan = finalize_category_statuses(
+            category_plan,
+            findings=combined_findings,
+            stages=stages,
+            skipped_tasks=skipped,
+            partial_reasons=partial_reasons,
+            llm_timed_out=any(s.timed_out for s in stages),
+        )
+        category_dict = final_cat_plan.to_dict()
         dropped_total = output.validated.dropped_count + dyn_dropped
         total_cache_hits = output.cache_hits + dyn_hits
         total_cache_misses = output.cache_misses + dyn_misses
@@ -809,11 +992,13 @@ class ReviewOrchestrator:
             escalation_reasons=tuple(escalation_reasons),
             dropped_findings=dropped_total,
             timings={"total_review_sec": max(0.0, time.monotonic() - started_mono)},
+            category_selection=category_dict,
         )
 
         pub_summary, pub_stage = await self._publish_safely(
             preliminary=preliminary,
             inline_candidates=tuple(combined_inline),
+            patches_by_path=patches_by_path,
             client=client,
             dry_run=dry_run,
             arm=arm,
@@ -870,6 +1055,10 @@ class ReviewOrchestrator:
                     final_result=final_result,
                     arm_label=arm_label,
                     pub_summary=pub_summary,
+                    suppressed_invariants=suppressed_invs,
+                    revalidation_failures=revalidation_failures,
+                    file_lines_by_path=file_lines_by_path,
+                    category_selection=category_dict,
                 ),
                 started_at=started_wall,
                 finished_at=time.time(),

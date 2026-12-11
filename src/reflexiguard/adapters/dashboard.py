@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import html
+import mimetypes
 import sqlite3
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote as url_quote
 
 from fastapi import APIRouter, Request, status
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 
 from reflexiguard.adapters.webhook import WebhookReviewService
 from reflexiguard.cache.store import SQLiteStore
@@ -55,18 +57,50 @@ def _fmt_ts(ts: float | None) -> str:
     return datetime.fromtimestamp(float(ts), tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
+_WEB_DIST_DIR = Path(__file__).resolve().parent / "web"
+
+
+def _load_spa_index_html() -> str | None:
+    index_file = _WEB_DIST_DIR / "index.html"
+    if not index_file.is_file():
+        return None
+    try:
+        return index_file.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
 def _render_page(*, title: str, body_html: str) -> HTMLResponse:
+    _ = title
+    spa_html = _load_spa_index_html()
+    if spa_html is not None:
+        rendered = spa_html
+        ssr_block = f'<div id="rg-ssr-snapshot" hidden aria-hidden="true">{body_html}</div>'
+        if '<div id="root"></div>' in rendered:
+            rendered = rendered.replace(
+                '<div id="root"></div>', f'<div id="root"></div>{ssr_block}', 1
+            )
+        elif "</body>" in rendered:
+            rendered = rendered.replace("</body>", f"{ssr_block}</body>", 1)
+        return HTMLResponse(content=rendered, status_code=status.HTTP_200_OK)
+
     doc = (
         "<!DOCTYPE html><html lang='en'><head>"
         "<meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        f"<title>{_safe(title)} — ReflexiGuard V2</title>"
+        "<meta name='application-name' content='ReflexiGuard'>"
+        "<title>ReflexiGuard</title>"
+        "<link rel='icon' type='image/svg+xml' href='/dashboard/favicon.svg'>"
+        "<link rel='manifest' href='/dashboard/manifest.json'>"
         f"<style>{_BASE_CSS}</style></head><body>"
-        "<header><h1>ReflexiGuard V2 — Read-Only Monitor</h1>"
+        "<header><h1>ReflexiGuard</h1>"
         "<nav>"
         "<a href='/dashboard'>Overview</a>"
-        "<a href='/dashboard/policy'>Policy Decisions</a>"
-        "<a href='/dashboard/health'>System Health</a>"
+        "<a href='/dashboard/pull-requests'>Pull Requests</a>"
+        "<a href='/dashboard/findings'>Security Findings</a>"
+        "<a href='/dashboard/history'>Review History</a>"
+        "<a href='/dashboard/status'>System Status</a>"
+        "<a href='/dashboard/settings'>Settings</a>"
         "</nav></header>"
         f"<main>{body_html}</main>"
         "</body></html>"
@@ -403,8 +437,52 @@ def create_dashboard_router() -> APIRouter:
     """Build strictly read-only GET routes for monitoring reviews, policy, and health."""
     router = APIRouter(tags=["dashboard"])
 
+    @router.get("/dashboard/assets/{asset_path:path}")
+    async def static_asset(asset_path: str) -> Response:
+        assets_root = (_WEB_DIST_DIR / "assets").resolve()
+        candidate = (assets_root / asset_path).resolve()
+        try:
+            candidate.relative_to(assets_root)
+        except ValueError:
+            return Response(status_code=status.HTTP_404_NOT_FOUND)
+        if not candidate.is_file():
+            return Response(status_code=status.HTTP_404_NOT_FOUND)
+        media_type, _ = mimetypes.guess_type(candidate.name)
+        return Response(
+            content=candidate.read_bytes(),
+            media_type=media_type or "application/octet-stream",
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
+    @router.get("/manifest.json")
+    @router.get("/dashboard/manifest.json")
+    async def web_manifest() -> Response:
+        candidate = _WEB_DIST_DIR / "manifest.json"
+        if candidate.is_file():
+            return Response(
+                content=candidate.read_bytes(),
+                media_type="application/manifest+json",
+            )
+        return Response(
+            content=b'{"name":"ReflexiGuard","short_name":"ReflexiGuard","start_url":"/dashboard"}',
+            media_type="application/manifest+json",
+        )
+
+    @router.get("/favicon.svg")
+    @router.get("/dashboard/favicon.svg")
+    async def web_favicon() -> Response:
+        candidate = _WEB_DIST_DIR / "favicon.svg"
+        if candidate.is_file():
+            return Response(content=candidate.read_bytes(), media_type="image/svg+xml")
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+
     @router.get("/", response_class=HTMLResponse)
     @router.get("/dashboard", response_class=HTMLResponse)
+    @router.get("/dashboard/pull-requests", response_class=HTMLResponse)
+    @router.get("/dashboard/findings", response_class=HTMLResponse)
+    @router.get("/dashboard/history", response_class=HTMLResponse)
+    @router.get("/dashboard/status", response_class=HTMLResponse)
+    @router.get("/dashboard/settings", response_class=HTMLResponse)
     async def overview(request: Request) -> HTMLResponse:
         store: SQLiteStore = request.app.state.store
         service: WebhookReviewService = request.app.state.webhook_service

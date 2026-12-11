@@ -55,6 +55,7 @@ from reflexiguard.llm.prompts import (
     build_a3_deep_request,
     build_a3_security_request,
     build_a3_test_suggest_request,
+    build_truncation_retry_request,
     format_numbered_lines,
 )
 from reflexiguard.llm.provider import InstalledModelInfo, LLMProvider
@@ -144,6 +145,12 @@ def _unit_head_snippet(lines: Sequence[str], unit: ChangedUnit) -> str:
     lo = max(1, unit.line_start - 3)
     hi = min(len(lines), unit.line_end + 3)
     return format_numbered_lines(lines, lo, hi)
+
+
+def _retry_focused_head_snippet(lines: Sequence[str], unit: ChangedUnit | None) -> str:
+    if not lines or unit is None:
+        return ""
+    return format_numbered_lines(lines, unit.line_start, unit.line_end)
 
 
 def _resolve_model_digest(installed: Sequence[InstalledModelInfo], model_name: str) -> str:
@@ -507,6 +514,94 @@ def _prepare_unit_context(
     )
 
 
+async def _attempt_truncation_recovery(
+    *,
+    request: LLMRequest,
+    truncated_result: LLMResult,
+    unit: ChangedUnit | None,
+    head_snippet: str,
+    static_summary: str,
+    stage_label: str,
+    task_id: str,
+    max_findings: int,
+    provider: LLMProvider,
+    settings: Settings,
+    store: SQLiteStore | None,
+    resources: ResourceManager | None,
+    deadline: Deadline,
+    acc: _StageAccumulator,
+) -> tuple[list[Finding], bool, bool]:
+    """Perform at most one bounded retry when Ollama response hits output truncation."""
+    if not settings.llm.truncation_retry_enabled or settings.llm.truncation_max_retries < 1:
+        reason = f"Response truncated (done_reason={truncated_result.done_reason})."
+        acc.partial_reasons.append(reason)
+        acc.skipped_tasks.append(SkippedTask(task=task_id, reason=reason))
+        acc.any_partial = True
+        return [], True, False
+
+    if deadline.is_expired() or not deadline.has_useful_budget(4.0):
+        reason = (
+            f"Response truncated (done_reason={truncated_result.done_reason}); "
+            "insufficient deadline remaining for retry."
+        )
+        acc.partial_reasons.append(reason)
+        acc.skipped_tasks.append(SkippedTask(task=task_id, reason=reason))
+        acc.any_partial = True
+        if deadline.is_expired():
+            acc.any_timed_out = True
+        return [], True, False
+
+    if resources is not None:
+        resources.sample_once()
+        est_ram = (
+            settings.llm.deep_model_ram_gib
+            if settings.llm.deep_model and request.model == settings.llm.deep_model
+            else settings.llm.expected_model_ram_gib
+        )
+        adm = resources.admission("llm", est_memory_gib=est_ram, model_resident=True)
+        if adm.decision != AdmissionDecision.ALLOW:
+            reason = f"{task_id}: LLM truncation retry admission {adm.decision.value}: {adm.reason}"
+            acc.partial_reasons.append(reason)
+            acc.skipped_tasks.append(SkippedTask(task=task_id, reason=reason))
+            acc.any_partial = True
+            return [], True, False
+
+    retry_req = build_truncation_retry_request(
+        request,
+        truncated_result=truncated_result,
+        unit=unit,
+        head_snippet=head_snippet,
+        static_summary=static_summary,
+        settings=settings.llm,
+        budgets=settings.budget,
+    )
+    retry_res = await provider.generate(retry_req, deadline=deadline)
+    _record_perf_sample(
+        store=store,
+        resources=resources,
+        llm_res=retry_res,
+        num_ctx=settings.llm.num_ctx,
+        num_thread=settings.llm.num_thread,
+    )
+    parsed_retry = await parse_and_repair_findings(
+        retry_res,
+        request=retry_req,
+        provider=None,
+        stage=stage_label,
+        max_findings=max_findings,
+        deadline=deadline,
+    )
+    if parsed_retry.partial:
+        reason = parsed_retry.error or (
+            f"{stage_label} truncation retry {parsed_retry.status} for {task_id}"
+        )
+        acc.partial_reasons.append(reason)
+        acc.skipped_tasks.append(SkippedTask(task=task_id, reason=reason))
+        acc.any_partial = True
+        return [], True, True
+    return list(parsed_retry.findings), False, True
+
+
 async def _run_findings_pass(
     *,
     request: LLMRequest,
@@ -519,8 +614,11 @@ async def _run_findings_pass(
     resources: ResourceManager | None,
     deadline: Deadline,
     acc: _StageAccumulator,
-) -> tuple[list[Finding], bool]:
-    """Execute one structured findings generation + bounded 1-shot repair pass."""
+    unit: ChangedUnit | None = None,
+    retry_head_snippet: str = "",
+    static_summary: str = "",
+) -> tuple[list[Finding], bool, bool]:
+    """Execute one structured findings pass with bounded repair or 1-shot truncation retry."""
     try:
         res = await provider.generate(request, deadline=deadline)
         _record_perf_sample(
@@ -530,6 +628,24 @@ async def _run_findings_pass(
             num_ctx=settings.llm.num_ctx,
             num_thread=settings.llm.num_thread,
         )
+        if res.truncated:
+            return await _attempt_truncation_recovery(
+                request=request,
+                truncated_result=res,
+                unit=unit,
+                head_snippet=retry_head_snippet,
+                static_summary=static_summary,
+                stage_label=stage_label,
+                task_id=task_id,
+                max_findings=max_findings,
+                provider=provider,
+                settings=settings,
+                store=store,
+                resources=resources,
+                deadline=deadline,
+                acc=acc,
+            )
+
         parsed = await parse_and_repair_findings(
             res,
             request=request,
@@ -543,15 +659,15 @@ async def _run_findings_pass(
             acc.partial_reasons.append(reason)
             acc.skipped_tasks.append(SkippedTask(task=task_id, reason=reason))
             acc.any_partial = True
-            return [], True
-        return list(parsed.findings), False
+            return [], True, False
+        return list(parsed.findings), False, False
     except (LLMError, ResourceAdmissionError, ConfigError, DeadlineExceededError) as exc:
         acc.any_partial = True
         if isinstance(exc, DeadlineExceededError):
             acc.any_timed_out = True
         acc.partial_reasons.append(f"{task_id}: {exc}")
         acc.skipped_tasks.append(SkippedTask(task=task_id, reason=str(exc)))
-        return [], True
+        return [], True, False
 
 
 async def _run_a3_test_pass(
@@ -639,6 +755,7 @@ async def _execute_unit(
     resources: ResourceManager | None,
     deadline: Deadline,
     acc: _StageAccumulator,
+    include_test_suggestions: bool = True,
 ) -> None:
     cached_rows = store.get_llm_findings(ctx.cache_key) if store is not None else None
     if cached_rows is not None:
@@ -661,6 +778,8 @@ async def _execute_unit(
     acc.cache_misses += 1
     unit_findings: list[Finding] = []
     failed_or_malformed = False
+    retried_from_truncation = False
+    retry_snippet = _retry_focused_head_snippet(file_lines_by_path.get(unit.file_path, ()), unit)
 
     if arm == Arm.A2_LIGHT:
         req = build_a2_request(
@@ -672,7 +791,7 @@ async def _execute_unit(
             budgets=settings.budget,
             model_override=active_model,
         )
-        found, err_flag = await _run_findings_pass(
+        found, err_flag, retried_flag = await _run_findings_pass(
             request=req,
             stage_label="a2_llm_review",
             task_id=f"llm:{unit.unit_id}",
@@ -683,9 +802,13 @@ async def _execute_unit(
             resources=resources,
             deadline=deadline,
             acc=acc,
+            unit=unit,
+            retry_head_snippet=retry_snippet,
+            static_summary=ctx.static_summary,
         )
         unit_findings.extend(found)
         failed_or_malformed = err_flag
+        retried_from_truncation = retried_flag
     else:
         deep_req = build_a3_deep_request(
             unit,
@@ -698,7 +821,7 @@ async def _execute_unit(
             budgets=settings.budget,
             model_override=active_model,
         )
-        deep_found, deep_err = await _run_findings_pass(
+        deep_found, deep_err, deep_retried = await _run_findings_pass(
             request=deep_req,
             stage_label="a3_deep_logic",
             task_id=f"llm:{unit.unit_id}:deep",
@@ -709,9 +832,13 @@ async def _execute_unit(
             resources=resources,
             deadline=deadline,
             acc=acc,
+            unit=unit,
+            retry_head_snippet=retry_snippet,
+            static_summary=ctx.static_summary,
         )
         unit_findings.extend(deep_found)
         failed_or_malformed = deep_err
+        retried_from_truncation = deep_retried
 
         if deadline.has_useful_budget(4.0):
             sec_req = build_a3_security_request(
@@ -725,7 +852,7 @@ async def _execute_unit(
                 budgets=settings.budget,
                 model_override=active_model,
             )
-            sec_found, sec_err = await _run_findings_pass(
+            sec_found, sec_err, sec_retried = await _run_findings_pass(
                 request=sec_req,
                 stage_label="a3_security",
                 task_id=f"llm:{unit.unit_id}:security",
@@ -736,9 +863,13 @@ async def _execute_unit(
                 resources=resources,
                 deadline=deadline,
                 acc=acc,
+                unit=unit,
+                retry_head_snippet=retry_snippet,
+                static_summary=ctx.static_summary,
             )
             unit_findings.extend(sec_found)
             failed_or_malformed = failed_or_malformed or sec_err
+            retried_from_truncation = retried_from_truncation or sec_retried
         else:
             failed_or_malformed = True
             acc.any_partial = True
@@ -749,20 +880,21 @@ async def _execute_unit(
                 )
             )
 
-        unit_findings.extend(
-            await _run_a3_test_pass(
-                unit=unit,
-                ctx=ctx,
-                active_model=active_model,
-                file_lines_by_path=file_lines_by_path,
-                provider=provider,
-                settings=settings,
-                store=store,
-                resources=resources,
-                deadline=deadline,
-                acc=acc,
+        if include_test_suggestions:
+            unit_findings.extend(
+                await _run_a3_test_pass(
+                    unit=unit,
+                    ctx=ctx,
+                    active_model=active_model,
+                    file_lines_by_path=file_lines_by_path,
+                    provider=provider,
+                    settings=settings,
+                    store=store,
+                    resources=resources,
+                    deadline=deadline,
+                    acc=acc,
+                )
             )
-        )
 
     validated_unit = validate_and_ground_llm_findings(
         unit_findings,
@@ -773,6 +905,15 @@ async def _execute_unit(
         max_evidence_chars=settings.storage.max_evidence_chars,
     )
     acc.dropped_findings += validated_unit.dropped_count
+    if retried_from_truncation and unit_findings and not validated_unit.findings:
+        failed_or_malformed = True
+        acc.any_partial = True
+        msg = (
+            f"llm:{unit.unit_id}: truncation retry findings failed validation "
+            f"({validated_unit.dropped_count} dropped)."
+        )
+        acc.partial_reasons.append(msg)
+        acc.skipped_tasks.append(SkippedTask(task=f"llm:{unit.unit_id}", reason=msg))
     acc.fresh_candidates.extend(validated_unit.findings)
 
     if store is not None and not failed_or_malformed:
@@ -839,6 +980,7 @@ async def run_llm_review_stage(
     deadline: Deadline,
     repo_policy_hash: str = "",
     dep_context_hash_base: str = "",
+    include_test_suggestions: bool = True,
 ) -> LLMPipelineOutput:
     """Execute bounded A2 or A3 LLM review stage, preserving deterministic A1 findings."""
     if arm not in (Arm.A2_LIGHT, Arm.A3_DEEP):
@@ -1022,6 +1164,7 @@ async def run_llm_review_stage(
                 resources=resources,
                 deadline=deadline,
                 acc=acc,
+                include_test_suggestions=include_test_suggestions,
             )
     finally:
         await _cleanup_schedule(

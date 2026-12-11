@@ -1,0 +1,15 @@
+{
+  "name": "ReflexiGuard",
+  "short_name": "ReflexiGuard",
+  "start_url": "/dashboard",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#8b5cf6",
+  "icons": [
+    {
+      "src": "/dashboard/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -21,7 +22,11 @@ from reflexiguard.analysis.scanners import (
     run_scanners_parallel,
 )
 from reflexiguard.analysis.scanners.bandit_scanner import BanditScanner
+from reflexiguard.analysis.scanners.c_cpp_scanner import CCppStaticScanner
+from reflexiguard.analysis.scanners.clang_tidy_scanner import ClangTidyScanner
+from reflexiguard.analysis.scanners.cppcheck_scanner import CppcheckScanner
 from reflexiguard.analysis.scanners.deps_scanner import DependencyScanner
+from reflexiguard.analysis.scanners.java_scanner import JavaStaticScanner
 from reflexiguard.analysis.scanners.radon_scanner import RadonScanner
 from reflexiguard.analysis.scanners.ruff_scanner import RuffScanner
 from reflexiguard.analysis.scanners.secrets_scanner import SecretsScanner
@@ -61,15 +66,25 @@ class StaticPipelineOutput:
     units_by_file: dict[str, list[ChangedUnit]]
 
 
-def build_default_scanners(*, complexity_threshold: int = 10) -> list[DeterministicScanner]:
-    """Instantiate the standard Phase 3 deterministic scanner suite."""
-    return [
+def build_default_scanners(
+    *,
+    complexity_threshold: int = 10,
+    enable_clang_tidy: bool = False,
+) -> list[DeterministicScanner]:
+    """Instantiate the multi-language deterministic scanner suite (Python, C, C++, Java)."""
+    scanners: list[DeterministicScanner] = [
         RuffScanner(),
         BanditScanner(),
         SecretsScanner(),
         RadonScanner(complexity_threshold=complexity_threshold),
+        CCppStaticScanner(complexity_threshold=complexity_threshold),
+        CppcheckScanner(),
+        JavaStaticScanner(complexity_threshold=complexity_threshold),
         DependencyScanner(),
     ]
+    if enable_clang_tidy or shutil.which("clang-tidy") is not None:
+        scanners.append(ClangTidyScanner())
+    return scanners
 
 
 def build_static_cache_key(
@@ -117,6 +132,10 @@ def _scanner_applies_to_file(scanner_name: str, entry: FileClassification) -> bo
     lang = entry.file.language.lower()
     if scanner_name in {"ruff", "bandit", "radon"}:
         return entry.should_scan_code and lang == "python"
+    if scanner_name in {"ccpp-static", "cppcheck", "clang-tidy"}:
+        return entry.should_scan_code and lang in {"c", "cpp"}
+    if scanner_name == "java-static":
+        return entry.should_scan_code and lang == "java"
     if scanner_name == "detect-secrets":
         return entry.should_scan_code
     if scanner_name == "pip-audit":
@@ -142,7 +161,9 @@ class StaticAnalysisPipeline:
         self._resources = resources
         self._symbol_index = symbol_index
         self._scanners: list[DeterministicScanner] = (
-            list(scanners) if scanners is not None else build_default_scanners()
+            list(scanners)
+            if scanners is not None
+            else build_default_scanners(enable_clang_tidy=self._settings.budget.enable_clang_tidy)
         )
         self._repo_policy_hash = repo_policy_hash
 

@@ -45,6 +45,19 @@ TEXT_EXTS = {
     ".example",
     ".sh",
     ".baseline",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".css",
+    ".html",
+    ".svg",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".java",
 }
 ALLOWED_EXTENSIONLESS_FILES = {"README.md", ".gitignore", "pre-push"}
 
@@ -182,6 +195,7 @@ def _run_detect_secrets_gate(secret_hits: list[str]) -> GateResult:
         )
     excl = (
         r"(\.venv|\.git|\.mypy_cache|\.pytest_cache|\.ruff_cache|"
+        r"frontend[/\\]node_modules|"
         r"__pycache__|reports[/\\]ship_failure\.md|\.secrets\.baseline)"
     )
     code, out = _run_cmd([ds_exe, "scan", "--all-files", "--exclude-files", excl])

@@ -50,6 +50,11 @@ policy_app = typer.Typer(
 app.add_typer(ollama_app, name="ollama")
 app.add_typer(benchmark_app, name="benchmark")
 app.add_typer(policy_app, name="policy")
+invariants_app = typer.Typer(
+    help="Inspect, approve, or revoke RID project invariants.",
+    no_args_is_help=True,
+)
+app.add_typer(invariants_app, name="invariants")
 
 _ALLOWED_SELF_REVIEW_ROOTS = ("src/", "tests/", "scripts/", "benchmarks/")
 
@@ -1054,6 +1059,86 @@ def policy_decisions(
             )
 
 
+@invariants_app.command("list")
+def invariants_list(
+    repo: Annotated[str | None, typer.Option("--repo", help="Optional owner/repo filter.")] = None,
+    status_filter: Annotated[
+        str | None,
+        typer.Option(
+            "--status", help="Filter by status (pending_approval, active, rejected, revoked)."
+        ),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Emit raw JSON.")] = False,
+) -> None:
+    """List distilled project invariants stored in SQLite."""
+    settings = _load_effective_settings(config)
+    with SQLiteStore(settings.storage.db_path) as store:
+        rows = store.list_project_invariants(repo=repo, status=status_filter, limit=200)
+    if json_out:
+        typer.echo(json.dumps({"count": len(rows), "items": rows}, indent=2))
+        return
+    typer.echo(f"Project invariants ({len(rows)}):")
+    for inv in rows:
+        typer.echo(
+            f"  - {inv.get('invariant_id')} [{inv.get('status')}] "
+            f"repo={inv.get('repo')} suppressed={inv.get('suppression_count', 0)} "
+            f"rule={inv.get('extracted_rule')}"
+        )
+
+
+@invariants_app.command("approve")
+def invariants_approve(
+    invariant_id: Annotated[str, typer.Argument(help="Invariant ID (e.g. inv_abc123).")],
+    by: Annotated[str, typer.Option("--by", help="Approver identifier.")] = "cli-developer",
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+) -> None:
+    """Approve a pending invariant so future PR reviews enforce it."""
+    settings = _load_effective_settings(config)
+    with SQLiteStore(settings.storage.db_path) as store:
+        try:
+            updated = store.update_project_invariant_status(
+                invariant_id, status="active", approved_by=by
+            )
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from exc
+    if updated is None:
+        typer.echo(f"Invariant not found: {invariant_id}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"Approved {invariant_id} (status={updated['status']}, by={by}).")
+
+
+@invariants_app.command("reject")
+def invariants_reject(
+    invariant_id: Annotated[str, typer.Argument(help="Invariant ID (e.g. inv_abc123).")],
+    by: Annotated[str, typer.Option("--by", help="Reviewer identifier.")] = "cli-developer",
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional TOML settings path."),
+    ] = None,
+) -> None:
+    """Reject a pending invariant or revoke an active one."""
+    settings = _load_effective_settings(config)
+    with SQLiteStore(settings.storage.db_path) as store:
+        existing = store.get_project_invariant(invariant_id)
+        if existing is None:
+            typer.echo(f"Invariant not found: {invariant_id}", err=True)
+            raise typer.Exit(code=1)
+        next_st = "revoked" if existing.get("status") == "active" else "rejected"
+        updated = store.update_project_invariant_status(
+            invariant_id, status=next_st, approved_by=by
+        )
+    assert updated is not None
+    typer.echo(f"Updated {invariant_id} -> {updated['status']}.")
+
+
 @app.command("serve")
 def serve(
     host: Annotated[
@@ -1088,6 +1173,14 @@ def serve(
         )
     target_host = host or settings.server.host
     target_port = port or settings.server.port
+    if target_host != settings.server.host or target_port != settings.server.port:
+        settings = settings.model_copy(
+            update={
+                "server": settings.server.model_copy(
+                    update={"host": target_host, "port": target_port}
+                )
+            }
+        )
     fastapi_app = create_app(settings=settings)
     typer.echo(
         f"Starting ReflexiGuard webhook & read-only dashboard at "

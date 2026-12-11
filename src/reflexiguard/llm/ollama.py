@@ -360,6 +360,7 @@ class OllamaProvider(LLMProvider):
             unit_id=request.unit_id,
             arm=request.arm.value,
             model=request.model,
+            num_predict=request.num_predict,
             prompt_eval_count=result.prompt_eval_count,
             eval_count=result.eval_count,
             wall_clock_sec=round(result.wall_clock_sec, 3),

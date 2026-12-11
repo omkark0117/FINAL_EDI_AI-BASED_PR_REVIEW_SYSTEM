@@ -34,3 +34,7 @@ reports/perf_*.json
 
 # Local Config Override
 reflexiguard.toml
+
+# Frontend Dependencies & Build Info
+frontend/node_modules/
+*.tsbuildinfo

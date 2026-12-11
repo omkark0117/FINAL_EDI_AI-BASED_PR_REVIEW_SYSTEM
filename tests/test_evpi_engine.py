@@ -1081,3 +1081,270 @@ def test_evpi_quantitative_metrics_benchmark() -> None:
     assert vuln_retention_rate == 1.0
     assert len(kept_mut) == 1 and len(sup_mut) == 0 and len(fails_mut) == 1
     assert elapsed_ms < 2000.0
+
+
+@pytest.mark.unit
+def test_evpi_legacy_verified_row_and_approval_consistency(tmp_path: Path) -> None:
+    """Pre-EVPI VERIFIED rows missing verification_status approve consistently."""
+    from reflexiguard.cache.migrations import _CORE_TABLES_DDL, _V2_TABLES_DDL, _V3_TABLES_DDL
+
+    db_path = tmp_path / "legacy_verified.db"
+    conn = sqlite3.connect(db_path)
+    for ddl in (*_CORE_TABLES_DDL, *_V2_TABLES_DDL, *_V3_TABLES_DDL):
+        conn.execute(ddl)
+
+    legacy_ver_json = json.dumps(
+        {
+            "evidence_grounded": True,
+            "faithfulness_score": 0.98,
+            "passed": True,
+            "reasons": [
+                "scope_bounded_to_repo_rule_and_path",
+                "verified_guard_anchor_in_code",
+                "explicit_developer_approval_required",
+            ],
+            "rejected_reason": None,
+            "requires_human_approval": True,
+            "scope_safe": True,
+            "self_consistent": True,
+        }
+    )
+    legacy_scope_json = json.dumps(
+        {
+            "ast_guard": "python_subprocess_const_args_shell_false",
+            "categories": ["security"],
+            "code_substring": "import subprocess",
+            "languages": ["python"],
+            "path_patterns": ["rid_test.py"],
+            "related_symbol": "get_python_version",
+            "repo": "vivekkhiratkar001-hub/edi-testing",
+            "required_guard_pattern": r"shell\s*=\s*False",
+            "rule_ids": ["BANDIT:B404"],
+            "severity_ceiling": "LOW",
+            "symbol_pattern": None,
+        }
+    )
+    conn.execute(
+        """
+        INSERT INTO project_invariants VALUES (
+            'inv_03eafdf62f33', 'vivekkhiratkar001-hub/edi-testing',
+            'Suppress `BANDIT:B404` when invariant holds',
+            'Subprocess uses constant list and shell=False.',
+            'Subprocess in get_python_version (rid_test.py) uses const args and shell=False',
+            'reb_3f84c495cbc3', 'fp_b404_rid_test', 5, 'developer',
+            ?, ?, 'pending_approval', NULL, NULL, NULL, 0, 100.0, 100.0
+        )
+        """,
+        (legacy_scope_json, legacy_ver_json),
+    )
+    conn.execute("PRAGMA user_version = 3")
+    conn.commit()
+    conn.close()
+
+    store = SQLiteStore(db_path)
+    # Seed matching PR #5 source lines for rid_test.py get_python_version()
+    store.record_run(
+        run_id="run_pr5",
+        repo="vivekkhiratkar001-hub/edi-testing",
+        pr_number=5,
+        head_sha="pr5_clean_head_sha",
+        status="COMPLETE",
+        summary_payload={
+            "findings_preview": [
+                {
+                    "fingerprint": "fp_b404_rid_test",
+                    "source": "bandit",
+                    "rule_id": "BANDIT:B404",
+                    "category": "security",
+                    "severity": "LOW",
+                    "confidence": 0.9,
+                    "file": "rid_test.py",
+                    "line_start": 1,
+                    "line_end": 1,
+                    "evidence": "import subprocess",
+                    "message": "Possible security risk associated with subprocess module.",
+                    "suggested_fix": "Use constant argument lists and shell=False.",
+                }
+            ],
+            "file_sources_preview": {
+                "rid_test.py": [
+                    "import subprocess",
+                    "",
+                    "",
+                    "def get_python_version():",
+                    "    return subprocess.run(",
+                    '        ["python", "--version"],',
+                    "        shell=False,",
+                    "        capture_output=True,",
+                    "        text=True",
+                    "    )",
+                ]
+            },
+        },
+        started_at=10.0,
+        finished_at=12.0,
+    )
+
+    loaded = store.get_project_invariant("inv_03eafdf62f33")
+    assert loaded is not None
+    assert loaded["verification"]["verification_status"] == "VERIFIED"
+
+    settings = Settings(
+        storage=StorageSettings(db_path=db_path),
+        server=ServerSettings(webhook_dry_run=True),
+    )
+    app = create_app(settings=settings, store=store)
+    with TestClient(app) as client:
+        listed = client.get("/api/dashboard/invariants").json()["items"]
+        assert len(listed) == 1
+        assert listed[0]["verification_status"] == "VERIFIED"
+        assert listed[0]["verification"]["verification_status"] == "VERIFIED"
+
+        res_app = client.post(
+            "/api/dashboard/invariants/inv_03eafdf62f33/approve",
+            headers=_UI_HEADERS,
+            json={"reviewer": "dashboard-developer"},
+        )
+        assert res_app.status_code == 200
+        approved = res_app.json()["invariant"]
+        assert approved["status"] == "active"
+        assert approved["verification"]["verification_status"] == "VERIFIED"
+        assert approved["language"] == "python"
+        assert approved["source_commit_sha"] == "pr5_clean_head_sha"
+        assert approved["evidence_fingerprint"]
+    store.close()
+
+
+@pytest.mark.unit
+def test_evpi_approve_reverification_blocks_contradicted_source_fail_open(tmp_path: Path) -> None:
+    """If stored source contradicts a stale VERIFIED claim, approval fails & persists REJECTED."""
+    db_path = tmp_path / "contradicted_approve.db"
+    store = SQLiteStore(db_path)
+    store.record_run(
+        run_id="run_unsafe_pr5",
+        repo="vivekkhiratkar001-hub/edi-testing",
+        pr_number=5,
+        head_sha="pr5_unsafe_head_sha",
+        status="COMPLETE",
+        summary_payload={
+            "findings_preview": [
+                {
+                    "fingerprint": "fp_b404_unsafe_0001",
+                    "source": "bandit",
+                    "rule_id": "BANDIT:B404",
+                    "category": "security",
+                    "severity": "LOW",
+                    "confidence": 0.9,
+                    "file": "rid_test.py",
+                    "line_start": 1,
+                    "line_end": 1,
+                    "evidence": "import subprocess",
+                    "message": "Subprocess import",
+                    "suggested_fix": "Avoid shell=True",
+                }
+            ],
+            "file_sources_preview": {
+                "rid_test.py": [
+                    "import subprocess",
+                    "",
+                    "def get_python_version():",
+                    '    return subprocess.run(["python", "--version"], shell=True)',
+                ]
+            },
+        },
+        started_at=10.0,
+        finished_at=12.0,
+    )
+    store.upsert_project_invariant(
+        {
+            "invariant_id": "inv_stale_unsafe",
+            "repo": "vivekkhiratkar001-hub/edi-testing",
+            "title": "Suppress BANDIT:B404",
+            "rationale": "Claims shell=False",
+            "extracted_rule": "Subprocess uses shell=False and constant args",
+            "source_rebuttal_id": "reb_stale_1",
+            "source_finding_fingerprint": "fp_b404_unsafe_0001",
+            "source_pr_number": 5,
+            "source_author": "dev",
+            "language": "python",
+            "category": "security",
+            "scope": {
+                "repo": "vivekkhiratkar001-hub/edi-testing",
+                "rule_ids": ["BANDIT:B404"],
+                "path_patterns": ["rid_test.py"],
+                "languages": ["python"],
+                "categories": ["security"],
+                "ast_guard": "python_subprocess_const_args_shell_false",
+                "predicate_type": "python_subprocess_const_args_shell_false",
+                "code_substring": "import subprocess",
+                "required_guard_pattern": r"shell\s*=\s*False",
+                "severity_ceiling": "LOW",
+            },
+            "verification": {
+                "passed": True,
+                "verification_status": "VERIFIED",
+                "faithfulness_score": 0.98,
+                "scope_safe": True,
+                "evidence_grounded": True,
+                "self_consistent": True,
+                "requires_human_approval": True,
+                "reasons": ["stale_claim"],
+                "rejected_reason": None,
+            },
+            "status": "pending_approval",
+            "created_at": 100.0,
+            "updated_at": 100.0,
+        }
+    )
+
+    settings = Settings(
+        storage=StorageSettings(db_path=db_path),
+        server=ServerSettings(webhook_dry_run=True),
+    )
+    app = create_app(settings=settings, store=store)
+    with TestClient(app) as client:
+        res_app = client.post(
+            "/api/dashboard/invariants/inv_stale_unsafe/approve",
+            headers=_UI_HEADERS,
+            json={"reviewer": "dashboard-developer"},
+        )
+        assert res_app.status_code == 422
+        assert res_app.json()["error_code"] == "INVARIANT_NOT_VERIFIED"
+
+        listed = client.get("/api/dashboard/invariants").json()["items"]
+        assert len(listed) == 1
+        assert listed[0]["status"] == "pending_approval"
+        assert listed[0]["verification_status"] == "REJECTED"
+        assert listed[0]["verification"]["verification_status"] == "REJECTED"
+        assert listed[0]["verification"]["passed"] is False
+        assert listed[0]["verification"]["rejected_reason"]
+    store.close()
+
+
+@pytest.mark.unit
+def test_evpi_resolve_verification_status_safety_clamps() -> None:
+    """Canonical verification resolver must prevent contradicting/unverified approvals."""
+    from reflexiguard.cache.store import resolve_invariant_verification_status
+
+    assert resolve_invariant_verification_status(None) == "REJECTED"
+    assert resolve_invariant_verification_status({"passed": True}) == "VERIFIED"
+    assert (
+        resolve_invariant_verification_status({"passed": True, "rejected_reason": "blocked"})
+        == "REJECTED"
+    )
+    assert (
+        resolve_invariant_verification_status({"passed": False, "verification_status": "VERIFIED"})
+        == "REJECTED"
+    )
+    assert (
+        resolve_invariant_verification_status(
+            {"passed": True, "verification_status": "INCONCLUSIVE"}
+        )
+        == "INCONCLUSIVE"
+    )
+    assert (
+        resolve_invariant_verification_status(
+            {"passed": True, "verification_status": "UNSUPPORTED"}
+        )
+        == "UNSUPPORTED"
+    )

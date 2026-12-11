@@ -14,6 +14,7 @@ from reflexiguard.core.models import (
     FindingTrace,
     Severity,
 )
+from reflexiguard.github.diff import infer_language
 from reflexiguard.rid.distiller import (
     distill_invariant_sync,
     extract_candidate_proposal_with_llm,
@@ -22,11 +23,15 @@ from reflexiguard.rid.enforcer import enforce_with_revalidation
 from reflexiguard.rid.evidence import collect_evidence_context
 from reflexiguard.rid.models import (
     DistillationResult,
+    InvariantScope,
     InvariantStatus,
+    PredicateType,
     ProjectInvariant,
     RevalidationFailureRecord,
     SuppressionRecord,
+    VerificationOutcome,
 )
+from reflexiguard.rid.verifiers import VerificationRequest, verify_with_language_verifier
 
 
 def dict_to_finding(raw: dict[str, Any], *, stage: str = "rid_lookup") -> Finding | None:
@@ -339,3 +344,156 @@ def enforce_stored_invariants(
             source_commit_sha=rec.source_commit_sha,
         )
     return kept_findings, kept_inline, suppressed
+
+
+def _resolve_reverify_predicate(scope: InvariantScope, lang: str) -> str | None:
+    if scope.predicate_type:
+        return scope.predicate_type
+    is_py_sub = scope.ast_guard == PredicateType.PYTHON_SUBPROCESS_CONST_ARGS_SHELL_FALSE.value or (
+        lang == "python" and scope.required_guard_pattern == r"shell\s*=\s*False"
+    )
+    return PredicateType.PYTHON_SUBPROCESS_CONST_ARGS_SHELL_FALSE.value if is_py_sub else None
+
+
+def _build_reverify_finding(
+    *,
+    source_fp: str,
+    scope: InvariantScope,
+    file_path: str,
+    first_line: str,
+) -> Finding:
+    raw_fp = source_fp or f"{scope.rule_ids[0]}:{file_path}:1"
+    safe_fp = raw_fp if len(raw_fp) >= 16 else raw_fp.ljust(16, "0")
+    return Finding(
+        fingerprint=safe_fp,
+        source=FindingSource.DETERMINISTIC,
+        rule_id=scope.rule_ids[0] if scope.rule_ids else "FINDING",
+        category=scope.categories[0] if scope.categories else "security",
+        severity=Severity.LOW,
+        confidence=0.8,
+        file=file_path,
+        line_start=1,
+        line_end=1,
+        evidence=scope.code_substring or first_line,
+        message="Re-verifying persisted invariant source evidence.",
+        suggested_fix="Maintain verified invariant safety guard.",
+        trace=FindingTrace(stage="evpi_reverify"),
+    )
+
+
+def _resolve_run_commit_sha(
+    store: SQLiteStore, *, repo: str, pr_number: int, existing_sha: Any
+) -> str | None:
+    if existing_sha:
+        return str(existing_sha)
+    repo_lc = repo.lower()
+    for run in store.list_runs(limit=100):
+        if (
+            str(run.get("repo") or "").lower() == repo_lc
+            and int(run.get("pr_number") or 0) == pr_number
+            and run.get("head_sha")
+        ):
+            return str(run["head_sha"])
+    return None
+
+
+def reverify_persisted_invariant(
+    store: SQLiteStore,
+    *,
+    invariant_id: str,
+    actor: str = "evpi-verifier",
+) -> dict[str, Any] | None:
+    """Re-verify a persisted invariant against stored PR source code when available."""
+    existing = store.get_project_invariant(invariant_id)
+    if existing is None:
+        return None
+
+    repo = str(existing.get("repo") or "")
+    pr_number = int(existing.get("source_pr_number") or 0)
+    source_fp = str(existing.get("source_finding_fingerprint") or "")
+    scope = InvariantScope.model_validate(
+        existing.get("scope") or {"repo": repo, "rule_ids": ["RULE"], "path_patterns": ["*"]}
+    )
+
+    finding = find_finding_in_run_history(
+        store, repo=repo, pr_number=pr_number, fingerprint=source_fp
+    )
+    concrete_paths = [p for p in scope.path_patterns if "*" not in p and "?" not in p]
+    file_path = finding.file if finding else (concrete_paths[0] if concrete_paths else "")
+    file_lines = (
+        load_file_lines_from_run(store, repo=repo, pr_number=pr_number, file_path=file_path)
+        if file_path
+        else None
+    )
+    lang = infer_language(file_path).lower() if file_path else "unknown"
+    eff_predicate = _resolve_reverify_predicate(scope, lang)
+    if not file_lines or not eff_predicate:
+        return existing
+
+    target_finding = finding or _build_reverify_finding(
+        source_fp=source_fp, scope=scope, file_path=file_path, first_line=file_lines[0]
+    )
+    commit_sha = _resolve_run_commit_sha(
+        store, repo=repo, pr_number=pr_number, existing_sha=existing.get("source_commit_sha")
+    )
+    updated_scope = scope.model_copy(update={"predicate_type": eff_predicate})
+    ev_res = verify_with_language_verifier(
+        VerificationRequest(
+            repo=repo,
+            finding=target_finding,
+            scope=updated_scope,
+            file_lines=file_lines,
+            invariant_id=invariant_id,
+            source_commit_sha=commit_sha,
+        )
+    )
+    ctx = collect_evidence_context(file_lines=file_lines, finding=target_finding, window=12)
+    anchor_ok = (
+        not updated_scope.code_substring
+        or updated_scope.code_substring.lower() in ctx.context_text.lower()
+    )
+    verified_ok = ev_res.verification_status == VerificationOutcome.VERIFIED and anchor_ok
+    out_status = (
+        VerificationOutcome.VERIFIED
+        if verified_ok
+        else (ev_res.verification_status if anchor_ok else VerificationOutcome.REJECTED)
+    )
+    fail_reason = (
+        None
+        if verified_ok
+        else (
+            ev_res.failure_reason
+            or ev_res.unsupported_reason
+            or (
+                "Required code anchor is no longer present in stored PR source."
+                if not anchor_ok
+                else f"Verification failed with `{out_status.value}`."
+            )
+        )
+    )
+    prev_ver = dict(existing.get("verification") or {})
+    prev_ver.update(
+        {
+            "passed": verified_ok,
+            "verification_status": out_status.value,
+            "rejected_reason": fail_reason,
+            "evidence_grounded": verified_ok,
+            "evidence_verification": ev_res.model_dump(mode="json"),
+        }
+    )
+    return store.update_project_invariant_verification(
+        invariant_id,
+        verification=prev_ver,
+        scope=updated_scope.model_dump(mode="json"),
+        language=ev_res.language or lang,
+        evidence_locations=[loc.model_dump(mode="json") for loc in ev_res.evidence_locations],
+        evidence_fingerprint=ev_res.code_fingerprint,
+        source_commit_sha=commit_sha,
+        verifier_version=ev_res.verifier_version,
+        last_validated_at=ev_res.verification_timestamp,
+        revalidation_required=not verified_ok,
+        invalidation_reason=fail_reason,
+        actor=actor,
+        event_type="verified" if verified_ok else "revalidation_failed",
+        detail=ev_res.evidence_explanation if verified_ok else str(fail_reason),
+    )

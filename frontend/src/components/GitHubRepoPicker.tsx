@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -67,6 +67,7 @@ export function GitHubRepoPicker({
   const [pullsLoading, setPullsLoading] = useState(false);
   const [pullsError, setPullsError] = useState<string | null>(null);
   const [pullsFetchedFor, setPullsFetchedFor] = useState<string | null>(null);
+  const pullsRequestSeqRef = useRef(0);
 
   const isSessionAuthenticated =
     browserState === "loading_repos" ||
@@ -131,10 +132,12 @@ export function GitHubRepoPicker({
 
   const loadPullsForRepo = useCallback(async (fullName: string) => {
     const cleaned = fullName.trim();
+    const requestSeq = ++pullsRequestSeqRef.current;
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleaned)) {
       setPulls([]);
       setPullsError(null);
       setPullsFetchedFor(null);
+      setPullsLoading(false);
       return;
     }
     const [owner, repo] = cleaned.split("/", 2);
@@ -142,9 +145,11 @@ export function GitHubRepoPicker({
     setPullsError(null);
     try {
       const res = await dashboardApi.listGitHubRepoPulls(owner, repo);
+      if (pullsRequestSeqRef.current !== requestSeq) return;
       setPulls(res.items);
       setPullsFetchedFor(cleaned);
     } catch (err) {
+      if (pullsRequestSeqRef.current !== requestSeq) return;
       setPulls([]);
       setPullsFetchedFor(cleaned);
       if (err instanceof ApiClientError) {
@@ -160,25 +165,34 @@ export function GitHubRepoPicker({
         setPullsError("Unable to load open pull requests right now.");
       }
     } finally {
-      setPullsLoading(false);
+      if (pullsRequestSeqRef.current === requestSeq) {
+        setPullsLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     if (!isSessionAuthenticated) {
+      pullsRequestSeqRef.current += 1;
       setPulls([]);
       setPullsError(null);
       setPullsFetchedFor(null);
+      setPullsLoading(false);
       return;
     }
     const cleaned = repoValue.trim();
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleaned)) {
+      pullsRequestSeqRef.current += 1;
       setPulls([]);
       setPullsError(null);
       setPullsFetchedFor(null);
+      setPullsLoading(false);
       return;
     }
-    void loadPullsForRepo(cleaned);
+    const timerId = window.setTimeout(() => {
+      void loadPullsForRepo(cleaned);
+    }, 150);
+    return () => window.clearTimeout(timerId);
   }, [repoValue, isSessionAuthenticated, loadPullsForRepo]);
 
   const handleAuthUpdated = (summary: GitHubAuthSummary) => {

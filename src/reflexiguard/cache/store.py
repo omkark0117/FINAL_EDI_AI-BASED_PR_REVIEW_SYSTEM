@@ -13,6 +13,29 @@ from typing import Any
 from reflexiguard.cache.migrations import apply_migrations
 from reflexiguard.core.errors import CacheIntegrityError
 
+_VALID_VERIFICATION_OUTCOMES: frozenset[str] = frozenset(
+    {"VERIFIED", "REJECTED", "INCONCLUSIVE", "UNSUPPORTED"}
+)
+
+
+def resolve_invariant_verification_status(ver: dict[str, Any] | None) -> str:
+    """Resolve canonical verification status across legacy and EVPI invariant records."""
+    if not isinstance(ver, dict):
+        return "REJECTED"
+    passed = bool(ver.get("passed", False))
+    raw = str(ver.get("verification_status") or "").strip().upper()
+    if not raw:
+        ev_sub = ver.get("evidence_verification")
+        if isinstance(ev_sub, dict):
+            raw = str(ev_sub.get("verification_status") or "").strip().upper()
+    if not raw:
+        raw = "VERIFIED" if (passed and not ver.get("rejected_reason")) else "REJECTED"
+    if raw not in _VALID_VERIFICATION_OUTCOMES:
+        return "REJECTED"
+    if not passed and raw == "VERIFIED":
+        return "REJECTED"
+    return raw
+
 
 class SQLiteStore:
     """Thread-safe, single-writer SQLite WAL store with startup integrity check."""
@@ -841,9 +864,12 @@ class SQLiteStore:
         except json.JSONDecodeError:
             item["scope"] = {}
         try:
-            item["verification"] = json.loads(str(item.pop("verification_json", "{}")))
+            decoded_ver = json.loads(str(item.pop("verification_json", "{}")))
+            item["verification"] = decoded_ver if isinstance(decoded_ver, dict) else {}
         except json.JSONDecodeError:
             item["verification"] = {}
+        ver_status = resolve_invariant_verification_status(item["verification"])
+        item["verification"]["verification_status"] = ver_status
         raw_locs = item.pop("evidence_locations_json", "[]")
         try:
             parsed_locs = json.loads(str(raw_locs))
@@ -903,9 +929,8 @@ class SQLiteStore:
         locs_json = json.dumps(invariant.get("evidence_locations") or [], sort_keys=True)
         inv_id = str(invariant["invariant_id"])
         repo = str(invariant["repo"])
-        ver_status = str(
-            (ver_dict or {}).get("verification_status")
-            or ("VERIFIED" if (ver_dict or {}).get("passed") else "REJECTED")
+        ver_status = resolve_invariant_verification_status(
+            ver_dict if isinstance(ver_dict, dict) else None
         )
         ev_fp = str(invariant.get("evidence_fingerprint") or "")
         commit_sha = (
@@ -1050,7 +1075,9 @@ class SQLiteStore:
                 return None
             existing = self._decode_invariant_row(existing_row)
             ver = existing.get("verification") or {}
-            ver_status = str(ver.get("verification_status") or "REJECTED")
+            ver_status = resolve_invariant_verification_status(
+                ver if isinstance(ver, dict) else None
+            )
             if status == "active" and (not ver.get("passed") or ver_status != "VERIFIED"):
                 raise ValueError(
                     f"Cannot activate invariant `{invariant_id}`: verification status is "
@@ -1102,6 +1129,125 @@ class SQLiteStore:
                 code_fingerprint=str(existing.get("evidence_fingerprint") or ""),
                 commit_sha=existing.get("source_commit_sha"),
                 detail=reason or f"Lifecycle status updated to {status}.",
+                now=now,
+            )
+            row = conn.execute(
+                "SELECT * FROM project_invariants WHERE invariant_id=?",
+                (invariant_id,),
+            ).fetchone()
+            return self._decode_invariant_row(row) if row is not None else None
+
+        updated: dict[str, Any] | None = self._run_write(_tx)
+        return updated
+
+    def update_project_invariant_verification(
+        self,
+        invariant_id: str,
+        *,
+        verification: dict[str, Any],
+        language: str | None = None,
+        scope: dict[str, Any] | None = None,
+        evidence_locations: list[dict[str, Any]] | None = None,
+        evidence_fingerprint: str | None = None,
+        source_commit_sha: str | None = None,
+        verifier_version: str | None = None,
+        last_validated_at: float | None = None,
+        revalidation_required: bool | None = None,
+        invalidation_reason: str | None = None,
+        actor: str = "evpi-verifier",
+        event_type: str = "reverified",
+        detail: str = "",
+    ) -> dict[str, Any] | None:
+        """Persist updated verification evidence and audit entry for an invariant."""
+        now = self._clock()
+        norm_status = resolve_invariant_verification_status(verification)
+        ver_payload = dict(verification)
+        ver_payload["verification_status"] = norm_status
+        ver_json = json.dumps(ver_payload, sort_keys=True)
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            existing_row = conn.execute(
+                "SELECT * FROM project_invariants WHERE invariant_id=?",
+                (invariant_id,),
+            ).fetchone()
+            if existing_row is None:
+                return None
+            existing = self._decode_invariant_row(existing_row)
+            eff_scope_json = (
+                json.dumps(scope, sort_keys=True)
+                if scope is not None
+                else json.dumps(existing.get("scope") or {}, sort_keys=True)
+            )
+            eff_locs_json = (
+                json.dumps(evidence_locations, sort_keys=True)
+                if evidence_locations is not None
+                else json.dumps(existing.get("evidence_locations") or [], sort_keys=True)
+            )
+            eff_fp = (
+                evidence_fingerprint
+                if evidence_fingerprint is not None
+                else str(existing.get("evidence_fingerprint") or "")
+            )
+            eff_sha = (
+                source_commit_sha
+                if source_commit_sha is not None
+                else existing.get("source_commit_sha")
+            )
+            eff_lang = language or str(existing.get("language") or "unknown")
+            eff_ver_ver = verifier_version or str(existing.get("verifier_version") or "evpi-v1")
+            eff_reval = (
+                1
+                if revalidation_required
+                else (
+                    0 if revalidation_required is False else (1 if norm_status != "VERIFIED" else 0)
+                )
+            )
+            conn.execute(
+                """
+                UPDATE project_invariants
+                SET verification_json=?,
+                    scope_json=?,
+                    language=?,
+                    evidence_locations_json=?,
+                    evidence_fingerprint=?,
+                    source_commit_sha=COALESCE(?, source_commit_sha),
+                    verifier_version=?,
+                    last_validated_at=COALESCE(?, last_validated_at),
+                    revalidation_required=?,
+                    invalidation_reason=?,
+                    updated_at=?
+                WHERE invariant_id=?
+                """,
+                (
+                    ver_json,
+                    eff_scope_json,
+                    eff_lang,
+                    eff_locs_json,
+                    eff_fp,
+                    eff_sha,
+                    eff_ver_ver,
+                    last_validated_at,
+                    eff_reval,
+                    invalidation_reason,
+                    now,
+                    invariant_id,
+                ),
+            )
+            self._insert_audit_row(
+                conn,
+                invariant_id=invariant_id,
+                repo=str(existing.get("repo") or ""),
+                pr_number=int(existing.get("source_pr_number") or 0),
+                event_type=event_type,
+                actor=actor,
+                verification_status=norm_status,
+                code_fingerprint=eff_fp,
+                commit_sha=eff_sha,
+                detail=(
+                    detail
+                    or str(ver_payload.get("rejected_reason") or "")
+                    or f"Verification updated: {norm_status}"
+                )[:400],
                 now=now,
             )
             row = conn.execute(

@@ -33,6 +33,7 @@ from reflexiguard.rid.service import (
     load_repo_invariants,
     process_and_store_rebuttal,
     process_and_store_rebuttal_async,
+    reverify_persisted_invariant,
 )
 from reflexiguard.rid.verifier import verify_invariant_faithfulness
 from reflexiguard.rid.verifiers import verify_with_language_verifier
@@ -64,6 +65,7 @@ __all__ = [
     "load_repo_invariants",
     "process_and_store_rebuttal",
     "process_and_store_rebuttal_async",
+    "reverify_persisted_invariant",
     "verify_invariant_faithfulness",
     "verify_with_language_verifier",
 ]

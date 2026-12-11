@@ -57,6 +57,7 @@ from reflexiguard.rid import (
     find_finding_in_run_history,
     load_file_lines_from_run,
     process_and_store_rebuttal,
+    reverify_persisted_invariant,
 )
 from reflexiguard.validation.findings import redact_secret_text
 from reflexiguard.validation.presentation import (
@@ -1536,7 +1537,7 @@ def create_dashboard_api_router() -> APIRouter:
                 user_obj = await client.request_json(
                     "GET",
                     "/user",
-                    deadline=Deadline.start(10.0),
+                    deadline=Deadline.start(max(20.0, settings.timeouts.github_http_sec * 1.5)),
                     use_etag=False,
                 )
         except (GitHubAPIError, ConfigError, DeadlineExceededError, OSError) as exc:
@@ -1594,9 +1595,10 @@ def create_dashboard_api_router() -> APIRouter:
                 },
                 status_code=status.HTTP_401_UNAUTHORIZED,
             )
+        settings: Settings = request.app.state.settings
         try:
             async with service.build_session_github_client(session_id) as client:
-                dl = Deadline.start(20.0)
+                dl = Deadline.start(max(45.0, settings.timeouts.github_http_sec * 3.0))
                 user_obj = await client.request_json("GET", "/user", deadline=dl, use_etag=False)
                 raw_repos = await client.get_paginated(
                     "/user/repos",
@@ -1687,13 +1689,14 @@ def create_dashboard_api_router() -> APIRouter:
                 },
                 status_code=status.HTTP_401_UNAUTHORIZED,
             )
+        settings: Settings = request.app.state.settings
         try:
             async with service.build_session_github_client(session_id) as client:
                 raw_pulls = await client.request_json(
                     "GET",
                     f"/repos/{owner}/{repo}/pulls",
                     params={"state": "open", "per_page": 50},
-                    deadline=Deadline.start(12.0),
+                    deadline=Deadline.start(max(30.0, settings.timeouts.github_http_sec * 2.0)),
                     use_etag=False,
                 )
         except (GitHubAPIError, ConfigError, DeadlineExceededError, OSError) as exc:
@@ -2038,6 +2041,8 @@ def create_dashboard_api_router() -> APIRouter:
                 audit_by_inv.setdefault(iid, []).append(a_row)
         for item in items:
             iid = str(item.get("invariant_id") or "")
+            ver_obj = item.get("verification") or {}
+            item["verification_status"] = str(ver_obj.get("verification_status") or "REJECTED")
             item["recent_suppressions"] = sup_by_inv.get(iid, [])[:10]
             item["audit_history"] = audit_by_inv.get(iid, [])[:15]
 
@@ -2163,6 +2168,16 @@ def create_dashboard_api_router() -> APIRouter:
             if body.expires_in_days is not None
             else None
         )
+        reverified = reverify_persisted_invariant(
+            store,
+            invariant_id=invariant_id,
+            actor=body.reviewer.strip() or "developer",
+        )
+        if reverified is None:
+            return _no_store_json(
+                {"detail": "Project invariant not found.", "error_code": "INVARIANT_NOT_FOUND"},
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
         try:
             updated = store.update_project_invariant_status(
                 invariant_id,
@@ -2171,8 +2186,11 @@ def create_dashboard_api_router() -> APIRouter:
                 expires_at=expires_at,
             )
         except ValueError as exc:
+            ver_obj = reverified.get("verification") or {}
+            reason = str(ver_obj.get("rejected_reason") or "").strip()
+            msg = f"{exc} Reason: {reason}" if reason else str(exc)
             return _no_store_json(
-                {"detail": str(exc), "error_code": "INVARIANT_NOT_VERIFIED"},
+                {"detail": msg, "error_code": "INVARIANT_NOT_VERIFIED", "invariant": reverified},
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             )
         if updated is None:

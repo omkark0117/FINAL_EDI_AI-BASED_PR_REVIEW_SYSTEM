@@ -85,6 +85,7 @@ export function InvariantPanel() {
       }
       await load();
     } catch (err) {
+      await load();
       setError(
         err instanceof ApiClientError ? err.message : "Failed to update invariant status.",
       );
@@ -143,12 +144,19 @@ export function InvariantPanel() {
         <div className="space-y-3">
           {items.map((inv) => {
             const life = lifecycleLabel(inv);
-            const verStatus =
+            const rawStatus = (
+              inv.verification_status ??
               inv.verification.verification_status ??
               inv.verification.evidence_verification?.verification_status ??
-              (inv.verification.passed ? "VERIFIED" : "REJECTED");
+              (inv.verification.passed && !inv.verification.rejected_reason ? "VERIFIED" : "REJECTED")
+            ).toUpperCase();
+            const verStatus = !inv.verification.passed && rawStatus === "VERIFIED" ? "REJECTED" : rawStatus;
             const verTone = verificationTone(verStatus);
             const evMeta = inv.verification.evidence_verification;
+            const failureReason =
+              evMeta?.failure_reason ||
+              evMeta?.unsupported_reason ||
+              inv.verification.rejected_reason;
             const locations = inv.evidence_locations?.length
               ? inv.evidence_locations
               : evMeta?.evidence_locations ?? [];
@@ -247,16 +255,19 @@ export function InvariantPanel() {
                         )}
                       </div>
                     ))}
-                    {(evMeta?.failure_reason ||
-                      evMeta?.unsupported_reason ||
-                      inv.verification.rejected_reason) && (
-                      <div className="text-[11px] text-[var(--tone-red-text)]">
-                        Reason:{" "}
-                        {evMeta?.failure_reason ||
-                          evMeta?.unsupported_reason ||
-                          inv.verification.rejected_reason}
-                      </div>
-                    )}
+                  </div>
+                )}
+
+                {failureReason && (
+                  <div
+                    style={{
+                      backgroundColor: "var(--tone-red-bg)",
+                      borderColor: "var(--tone-red-border)",
+                      color: "var(--tone-red-text)",
+                    }}
+                    className="rounded-lg border px-3 py-2 text-[11px]"
+                  >
+                    <strong>Verification failure:</strong> {failureReason}
                   </div>
                 )}
 

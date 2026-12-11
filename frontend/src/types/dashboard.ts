@@ -317,6 +317,7 @@ export interface ProjectInvariantItem {
   evidence_fingerprint?: string;
   source_commit_sha?: string | null;
   verifier_version?: string;
+  verification_status?: "VERIFIED" | "REJECTED" | "INCONCLUSIVE" | "UNSUPPORTED" | string;
   suppression_count: number;
   created_at: number;
   updated_at: number;
